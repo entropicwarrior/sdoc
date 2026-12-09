@@ -2450,8 +2450,10 @@ function renderTable(table) {
 
   // Copy icon appended to body cells in a `copy` directive column. data-copy
   // carries the raw cell text so the shared copy handler copies it verbatim.
+  // An empty cell gets none: a totals row in a copy column otherwise carried a
+  // button that copied nothing.
   function copyBtn(cell, c) {
-    if (!colCopy[c]) return "";
+    if (!colCopy[c] || !cell.trim()) return "";
     return ` <button class="sdoc-copy-btn sdoc-copy-inline" data-copy="${escapeAttr(cell.trim())}" title="Copy">⧉</button>`;
   }
   const classes = ["sdoc-table"];

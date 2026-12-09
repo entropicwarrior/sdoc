@@ -5100,6 +5100,14 @@ test("headerless table supports a copy directive row", () => {
   assert(html.includes('data-copy="ACGTGGCA"'), "copy applied in headerless table");
 });
 
+test("an empty cell in a copy column gets no copy button", () => {
+  // A totals row leaves the copy column empty; a button there copied nothing.
+  const html = renderHtmlBody("{[table]\n  Gene | Sequence\n       | copy\n  BRCA1 | ACGTGGCA\n  **All** | \n}");
+  assert(html.includes('data-copy="ACGTGGCA"'), "the filled cell keeps its button");
+  assert(!html.includes('data-copy=""'), "the empty cell has none: " + html);
+  assert((html.match(/sdoc-copy-btn/g) || []).length === 1, "exactly one button");
+});
+
 // ============================================================
 console.log("\n--- Preview scroll sync ---");
 {
