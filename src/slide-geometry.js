@@ -501,12 +501,31 @@ const MEASURE_SCRIPT = `
     document.body.appendChild(el);
   }
 
+  // The next frame, or a short timer if no frame comes first.
+  //
+  // Nothing here needs a painted frame: getBoundingClientRect forces layout by
+  // itself, and the script sets the scale and parks each slide on its own. The
+  // frame was only a moment for the page to settle. But under
+  // --virtual-time-budget Chrome skips virtual time forward whenever nothing
+  // it counts as work is pending, and producing a frame is not counted. A deck
+  // whose first frame takes real time to paint (two 3200 by 1440 PNGs did it)
+  // spent its whole budget in about a second, and was serialised still waiting
+  // for that frame, so it never reported. Retrying with a larger budget failed
+  // in the same place. A timer is virtual time's own kind of task, so it
+  // always runs; where frames flow, the frame still comes first.
+  function afterFrame(fn) {
+    var done = false;
+    var go = function () { if (!done) { done = true; fn(); } };
+    requestAnimationFrame(go);
+    setTimeout(go, 100);
+  }
+
   function start() {
     // Fonts first: a drawing's labels are rasterised with whatever face has
     // loaded, and measuring before they settle moves everything.
     var go = function () {
-      requestAnimationFrame(function () {
-        rasteriseSvgs(function () { requestAnimationFrame(run); });
+      afterFrame(function () {
+        rasteriseSvgs(function () { afterFrame(run); });
       });
     };
     if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
@@ -574,18 +593,14 @@ function dumpDom(chrome, fileUrl, outPath, timeoutMs, megabytes, elementId, atte
         // past that: a virtual-time budget fast-forwards timers and delays
         // the dump until the budget is spent.
         // Virtual time, not wall clock: Chrome fast-forwards through idle
-        // periods, so a generous budget costs little on a simple deck and is
-        // the difference between reporting and being cut off on a busy one.
-        // Decoding images spends it — the SVG rasterising pass waits on one
-        // decode per drawing — and a page cut off mid-pass never reports at
-        // all, which surfaces as "serialised before it reported its geometry"
-        // rather than as anything about time.
-        // Virtual time, not wall clock: Chrome fast-forwards through idle
-        // periods, so a generous budget costs little on a simple deck. It is
-        // spent decoding images — the SVG rasterising pass waits on one decode
-        // per drawing — and a page cut off mid-pass never reports at all,
-        // which surfaces as "serialised before it reported its geometry"
-        // rather than as anything about time.
+        // periods, so a generous budget costs little on a simple deck. A page
+        // cut off before it reports surfaces as "Chrome exited before
+        // reporting" or "serialised before it reported its geometry", rather
+        // than as anything about time.
+        // What virtual time skips over is real-time work it does not count:
+        // producing a frame is one. A script that waited on a frame could see
+        // the whole budget pass, however large, in about a second, so the
+        // measuring scripts no longer depend on one (afterFrame, above).
         // Widened per attempt, exactly as the wall-clock window is. This is
         // the budget that actually binds on a large deck: when it runs out
         // Chrome serialises the page as it stands and exits, so a retry on
