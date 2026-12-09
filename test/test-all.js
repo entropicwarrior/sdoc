@@ -172,6 +172,39 @@ test("empty inline block", () => {
   assert(r.nodes[0].children.length === 0);
 });
 
+test("an inline block may hold an inline marker or copy span", () => {
+  // Their braces are content, not structure. Without this the line became a
+  // paragraph that printed its own braces.
+  const marker = parseSdoc("# Morale\n{ Holding at {+nominal+} }");
+  assert(marker.errors.length === 0);
+  assert(marker.nodes[0].children[0].text === "Holding at {+nominal+}",
+    "the marker is kept as content: " + JSON.stringify(marker.nodes[0].children[0]));
+  const html = renderHtmlBody("# Morale\n{ Holding at {+nominal+} }");
+  assert(html.includes('<span class="sdoc-mark sdoc-mark-positive">nominal</span>'), "and renders as a marker");
+  assert(!html.includes("{ Holding"), "with no literal braces: " + html);
+
+  const copy = parseSdoc("# Key\n{ {copy}AB-12{/copy} }");
+  assert(copy.nodes[0].children[0].text === "{copy}AB-12{/copy}", JSON.stringify(copy.nodes[0].children[0]));
+
+  // Every one of the seven marker characters.
+  for (const c of ["+", "=", "^", "?", "!", "-", "~"]) {
+    const r = parseSdoc(`# M\n{ a {${c}b${c}} c }`);
+    assert(r.nodes[0].children[0].text === `a {${c}b${c}} c`, `marker ${c}: ` + JSON.stringify(r.nodes[0].children[0]));
+  }
+});
+
+test("an inline block with a stray brace is still not one", () => {
+  // Only braces the inline parser would consume are allowed; anything else
+  // leaves the line a paragraph, as the specification says.
+  const r = parseSdoc("# Bad\n{\n  { a { b }\n}");
+  const para = r.nodes[0].children.find((n) => n.type === "paragraph");
+  assert(para && para.text === "{ a { b }", JSON.stringify(r.nodes[0].children));
+  // An unclosed marker is not a marker, so its brace still counts.
+  const open = parseSdoc("# Open\n{\n  { a {+b }\n}");
+  const p2 = open.nodes[0].children.find((n) => n.type === "paragraph");
+  assert(p2 && p2.text === "{ a {+b }", JSON.stringify(open.nodes[0].children));
+});
+
 // ============================================================
 console.log("\n--- K&R Brace Style ---");
 

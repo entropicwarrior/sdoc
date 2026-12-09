@@ -133,7 +133,7 @@
             { 1.0 }
             ```
 
-            Inline blocks must not contain unescaped \`{\` or \`}\` characters.
+            Inline blocks must not contain unescaped \`{\` or \`}\` characters, except the braces of an inline marker such as \`{+text+}\` or a copy span \`{copy}text{/copy}\`.
         }
 
         # Implicit Root @implicit-root

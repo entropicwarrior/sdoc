@@ -592,6 +592,27 @@ function parseScope(cursor) {
   return makeScopeNode(parsedHeading, blockResult.children, true, scopeStartLine, cursor.index);
 }
 
+// The marker characters of the inline braces: {+positive+}, {=neutral=},
+// {^note^}, {?caution?}, {!warning!}, {-negative-} and {~highlight~}.
+const INLINE_MARK_CHARS = new Set(["+", "=", "^", "?", "!", "-", "~"]);
+
+// Where an inline construct written with braces ends, if one starts at `i`:
+// a marker or a copy span ({copy}text{/copy}). Returns the index after it, or
+// -1. It finds the close the way parseInline does, so a brace belongs to the
+// inline markup here exactly when the inline parser would consume it.
+function inlineBraceSpanEnd(text, i) {
+  if (text.startsWith("{copy}", i)) {
+    const end = findUnescaped(text, i + 6, "{/copy}");
+    return end === -1 ? -1 : end + 7;
+  }
+  const mc = text[i + 1];
+  if (INLINE_MARK_CHARS.has(mc)) {
+    const end = findUnescaped(text, i + 2, mc + "}");
+    return end === -1 ? -1 : end + 2;
+  }
+  return -1;
+}
+
 function tryParseInlineBlock(trimmed) {
   // Check if line matches pattern { ... }
   if (!trimmed.startsWith(COMMAND_SCOPE_OPEN) || !trimmed.endsWith(COMMAND_SCOPE_CLOSE)) {
@@ -601,13 +622,23 @@ function tryParseInlineBlock(trimmed) {
   // Extract content between { and }
   const content = trimmed.slice(1, -1).trim();
 
-  // Check for nested braces - if there are any unescaped { or }, this isn't a simple inline block
+  // Check for nested braces - if there are any unescaped { or }, this isn't a simple inline block.
+  // Braces that belong to an inline marker or copy span are content, not
+  // structure: without this, `{ Holding at {+nominal+} }` became a paragraph
+  // showing its own braces.
   let depth = 0;
   let i = 0;
   while (i < content.length) {
     if (content[i] === "\\" && i + 1 < content.length && ESCAPABLE.has(content[i + 1])) {
       i += 2;
       continue;
+    }
+    if (content[i] === "{") {
+      const end = inlineBraceSpanEnd(content, i);
+      if (end !== -1) {
+        i = end;
+        continue;
+      }
     }
     if (content[i] === "{" || content[i] === "}") {
       depth++;
