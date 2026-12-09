@@ -2058,13 +2058,13 @@
     {
         **Forgetting blank lines between meta properties.** SDOC joins
         consecutive lines into a single paragraph. Put a blank line between
-        each \`key: value\` pair in \`@meta\`:
+        each \`key: value\` pair in \`@meta\`, and the same goes for a slide's
+        configuration lines and a connector's keys:
 
         ```
         # Wrong — these become one paragraph:
         @meta {
             type: slides
-
             title: My Deck
         }
 

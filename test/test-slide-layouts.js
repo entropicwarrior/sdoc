@@ -1117,6 +1117,29 @@ test("a line a connector does not understand is reported rather than deleted", (
   }
 });
 
+test("a connector whose keys are on consecutive lines is told why, not just that", () => {
+  // Without blank lines the keys join into one paragraph, and a paragraph of
+  // more than one line is never configuration, so the whole connector arrives
+  // as one unread line. "Does not understand" alone was taken for a theme that
+  // cannot draw connectors; the warning has to name the cause.
+  const joined = CONNECTOR_DECK.replace(
+    /from: @alpha right\n\n\s+to: @beta left\n\n\s+shape: straight\n\n\s+node: both/,
+    "from: @alpha right\n                to: @beta left\n                shape: straight\n                node: both"
+  );
+  assert(joined !== CONNECTOR_DECK, "the fixture was rewritten");
+  const warnings = [];
+  const html = render(joined, { warnings });
+  assert(!html.includes("data-sdoc-connectors"), "nothing is drawn");
+  assert(warnings.some((w) => w.message.includes("consecutive lines") && w.message.includes("blank line")),
+    "the cause is named: " + JSON.stringify(warnings));
+
+  // One misspelt key on its own line is still the general complaint.
+  const single = [];
+  render(CONNECTOR_DECK.replace("node: both", "nodes: both"), { warnings: single });
+  assert(!single.some((w) => w.message.includes("consecutive lines")),
+    "a lone unknown key is not mistaken for joined keys: " + JSON.stringify(single));
+});
+
 test("a connector joining an element to itself is reported", () => {
   // Both anchors resolve on one box, so the run has no length and nothing is
   // drawn — the silent absence this feature exists to remove, arrived at by a
@@ -2229,6 +2252,96 @@ browser.group(() => {
       assert(pictures.every((a) => a.chrome === true), "and is marked as chrome");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a deck whose first frame is slow to paint still reports, on its first attempt", async () => {
+    // Two 3200 by 1440 pictures make the first frame slow to paint. Under
+    // --virtual-time-budget a frame is real-time work that virtual time does
+    // not wait for, so a measuring script that waited on one saw the whole
+    // budget pass in about a second and was serialised before it reported:
+    // eleven runs in twelve failed this way on one attempt each, and a retry
+    // with a larger budget failed in the same place. Each run here has one
+    // attempt, and all of them must report.
+    const zlib = require("zlib");
+    const { inlineDeckImages } = require("../src/slide-renderer.js");
+    const dir = tempDir("sdoc-slow-frame-");
+
+    const crcTable = [];
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable.push(c >>> 0);
+    }
+    const crc32 = (buf) => {
+      let c = 0xffffffff;
+      for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const chunk = (type, data) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length);
+      const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(body));
+      return Buffer.concat([len, body, crc]);
+    };
+    // A gradient with a little noise per row: it compresses to about 1.4MB,
+    // and decodes to the full 3200 by 1440 every time it is painted.
+    const writePng = (file, w, h, seed) => {
+      const stride = 1 + 3 * w;
+      const raw = Buffer.alloc(stride * h);
+      let s = seed;
+      for (let y = 0; y < h; y++) {
+        s = (s * 1103515245 + 12345) >>> 0;
+        const noise = (s >>> 16) & 0x0f;
+        for (let x = 0; x < w; x++) {
+          const v = (Math.floor((x * 255) / w) ^ (y & 7)) & 0xff;
+          const at = y * stride + 1 + 3 * x;
+          raw[at] = v;
+          raw[at + 1] = (v + noise) & 0xff;
+          raw[at + 2] = 255 - v;
+        }
+      }
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      fs.writeFileSync(path.join(dir, file), Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", zlib.deflateSync(raw, { level: 6 })),
+        chunk("IEND", Buffer.alloc(0)),
+      ]));
+    };
+    writePng("a.png", 3200, 1440, 1);
+    writePng("b.png", 3200, 1440, 2);
+
+    const parsed = parseSdoc(
+      "# Deck {\n" +
+      "    # One {\n        ![a](a.png =100%)\n    }\n" +
+      "    # Two {\n        ![b](b.png =100%)\n    }\n" +
+      "    # Drawn {\n        ```svg\n" +
+      '        <svg viewBox="0 0 400 200" xmlns="http://www.w3.org/2000/svg"><rect width="120" height="80" fill="#468"/></svg>\n' +
+      "        ```\n    }\n" +
+      "}"
+    );
+    assert(parsed.errors.length === 0, "fixture parses");
+    const { nodes, meta } = extractMeta(parsed.nodes);
+    const theme = loadTheme(path.join(__dirname, "..", "themes", "default"));
+    // Embedded, as every build does, so the page loads nothing from disk.
+    const built = inlineDeckImages(renderSlides(nodes, {
+      meta, themeCss: theme.themeCss, themeJs: theme.themeJs, themeConfig: theme.themeConfig,
+    }), dir);
+    assert(built.missing.length === 0, "both pictures are embedded: " + JSON.stringify(built.missing));
+    const htmlPath = path.join(dir, "deck.html");
+    fs.writeFileSync(htmlPath, built.html, "utf-8");
+
+    for (let run = 1; run <= 3; run++) {
+      const geometry = await harvestGeometry(htmlPath, { attempts: 1 });
+      assert(geometry.slides.length === 3, `run ${run}: every slide is measured`);
+      assert(geometry.rasterised >= 1, `run ${run}: the drawing is rasterised before the walk`);
     }
   });
 });

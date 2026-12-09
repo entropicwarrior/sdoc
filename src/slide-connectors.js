@@ -271,6 +271,21 @@ function parseEndpoint(value) {
   return { id: match[1], point: (match[2] || "auto").toLowerCase() };
 }
 
+// Whether a line a connector could not read is really several of its keys
+// run together. Consecutive lines join into one paragraph, as everywhere in
+// SDOC, and a paragraph spanning more than one source line is never
+// configuration, so a connector written without blank lines between its keys
+// arrives as a single line that opens with a key and holds another. It is the
+// format's most common mistake, and reported only as "a line a connector does
+// not understand" it was taken for a theme that cannot draw connectors.
+const RE_CONNECTOR_KEY = new RegExp(`(?:^|\\s)(?:${[...CONNECTOR_KEYS].join("|")})\\s*:`, "gi");
+
+function isJoinedKeys(text) {
+  const t = String(text || "");
+  return new RegExp(`^\\s*(?:${[...CONNECTOR_KEYS].join("|")})\\s*:`, "i").test(t) &&
+    (t.match(RE_CONNECTOR_KEY) || []).length > 1;
+}
+
 // One connector, read from the child scope that describes it.
 //
 // `config` is what extractConfig() kept and `leftovers` is what it handed
@@ -303,6 +318,13 @@ function readConnector(config, index, leftovers) {
 
   for (const node of leftovers || []) {
     const text = node.type === "paragraph" ? node.text : `a ${node.type}`;
+    if (node.type === "paragraph" && isJoinedKeys(text)) {
+      errors.push(
+        `${where} has its keys on consecutive lines, which join into one paragraph: ${text} ` +
+          `(put a blank line between each key, as in @meta)`
+      );
+      continue;
+    }
     errors.push(
       `${where} has a line a connector does not understand: ${text} ` +
         `(it takes ${[...CONNECTOR_KEYS].join(", ")}; shape is one of ${[...SHAPES].join(", ")} ` +

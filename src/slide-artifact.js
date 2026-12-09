@@ -1352,11 +1352,22 @@ const ARTIFACT_SCRIPT = `
     document.body.appendChild(el);
   }
 
+  // The next frame, or a short timer if no frame comes first. The same helper,
+  // for the same reason, as in the geometry harvest (src/slide-geometry.js):
+  // under --virtual-time-budget a frame that takes real time to paint lets the
+  // whole budget pass, and the page is serialised before it reports.
+  function afterFrame(fn) {
+    var done = false;
+    var go = function () { if (!done) { done = true; fn(); } };
+    requestAnimationFrame(go);
+    setTimeout(go, 100);
+  }
+
   function start() {
     if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
-      document.fonts.ready.then(function () { requestAnimationFrame(run); });
+      document.fonts.ready.then(function () { afterFrame(run); });
     } else {
-      requestAnimationFrame(run);
+      afterFrame(run);
     }
   }
   // Pictures are painted before anything is measured, because a bake replaces
