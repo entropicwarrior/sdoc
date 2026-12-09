@@ -1117,6 +1117,29 @@ test("a line a connector does not understand is reported rather than deleted", (
   }
 });
 
+test("a connector whose keys are on consecutive lines is told why, not just that", () => {
+  // Without blank lines the keys join into one paragraph, and a paragraph of
+  // more than one line is never configuration, so the whole connector arrives
+  // as one unread line. "Does not understand" alone was taken for a theme that
+  // cannot draw connectors; the warning has to name the cause.
+  const joined = CONNECTOR_DECK.replace(
+    /from: @alpha right\n\n\s+to: @beta left\n\n\s+shape: straight\n\n\s+node: both/,
+    "from: @alpha right\n                to: @beta left\n                shape: straight\n                node: both"
+  );
+  assert(joined !== CONNECTOR_DECK, "the fixture was rewritten");
+  const warnings = [];
+  const html = render(joined, { warnings });
+  assert(!html.includes("data-sdoc-connectors"), "nothing is drawn");
+  assert(warnings.some((w) => w.message.includes("consecutive lines") && w.message.includes("blank line")),
+    "the cause is named: " + JSON.stringify(warnings));
+
+  // One misspelt key on its own line is still the general complaint.
+  const single = [];
+  render(CONNECTOR_DECK.replace("node: both", "nodes: both"), { warnings: single });
+  assert(!single.some((w) => w.message.includes("consecutive lines")),
+    "a lone unknown key is not mistaken for joined keys: " + JSON.stringify(single));
+});
+
 test("a connector joining an element to itself is reported", () => {
   // Both anchors resolve on one box, so the run has no length and nothing is
   // drawn — the silent absence this feature exists to remove, arrived at by a
