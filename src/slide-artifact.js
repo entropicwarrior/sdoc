@@ -2020,11 +2020,17 @@ function declarationsFor(node, ctx, inherited) {
   return d;
 }
 
+// The subset's alignment words from the browser's computed ones. Chrome 158
+// computes `align-items: flex-start` as "flow-start" (and flex-end as
+// "flow-end"), which the subset does not have: every flex box a theme aligned
+// to its start was refused by the validator, and the export failed on decks
+// that had not changed. Both spellings mean the same here.
+const ALIGN_WORDS = { "flex-start": "start", "flex-end": "end", "flow-start": "start", "flow-end": "end" };
 function alignWord(v) {
-  return ({ "flex-start": "start", "flex-end": "end" })[v] || v;
+  return ALIGN_WORDS[v] || v;
 }
 function justifyWord(v) {
-  return ({ "flex-start": "start", "flex-end": "end" })[v] || v;
+  return ALIGN_WORDS[v] || v;
 }
 
 function gridTracks(value, scale) {
