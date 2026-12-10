@@ -598,8 +598,10 @@ const INLINE_MARK_CHARS = new Set(["+", "=", "^", "?", "!", "-", "~"]);
 
 // Where an inline construct written with braces ends, if one starts at `i`:
 // a marker or a copy span ({copy}text{/copy}). Returns the index after it, or
-// -1. It finds the close the way parseInline does, so a brace belongs to the
-// inline markup here exactly when the inline parser would consume it.
+// -1. It finds the close as parseInline does, at the first unescaped one. It
+// knows nothing of code spans or emphasis, which parseInline reads first, so a
+// line that mixes them can count as a span what parseInline reads otherwise;
+// such a line printed its braces before this was added, too.
 function inlineBraceSpanEnd(text, i) {
   if (text.startsWith("{copy}", i)) {
     const end = findUnescaped(text, i + 6, "{/copy}");
@@ -616,6 +618,14 @@ function inlineBraceSpanEnd(text, i) {
 function tryParseInlineBlock(trimmed) {
   // Check if line matches pattern { ... }
   if (!trimmed.startsWith(COMMAND_SCOPE_OPEN) || !trimmed.endsWith(COMMAND_SCOPE_CLOSE)) {
+    return null;
+  }
+
+  // A line that is one marker or copy span from end to end, `{!careful!}`, is
+  // that span: its outer braces are the marker's own. Read as an inline block
+  // it printed `!careful!` with no mark, and with a span nested inside it, it
+  // took the line out of the paragraph it belonged to.
+  if (inlineBraceSpanEnd(trimmed, 0) === trimmed.length) {
     return null;
   }
 

@@ -120,7 +120,7 @@ Content of Section B.
 { 42 }
             ```
 
-            Inline blocks must not contain unescaped `{` or `}` characters, except the braces of an inline marker such as `{+text+}` or a copy span `{copy}text{/copy}`.
+            Inline blocks must not contain unescaped `{` or `}` characters outside an inline marker such as `{+text+}` or a copy span `{copy}text{/copy}`: a marker or span, from its open to its close, is content. A line that is one marker or copy span from end to end, such as `{!careful!}`, is that marker, not an inline block.
         }
     }
 

@@ -205,6 +205,44 @@ test("an inline block with a stray brace is still not one", () => {
   assert(p2 && p2.text === "{ a {+b }", JSON.stringify(open.nodes[0].children));
 });
 
+test("a line that is one marker from end to end is the marker, not an inline block", () => {
+  // Its outer braces are the marker's. After a heading, after a list item and
+  // as a list continuation, it stays a marked line in the paragraph or item.
+  const warn = renderHtmlBody("# Deploy\n{!Never run {copy}x{/copy} on prod!}\nMore text.");
+  assert(warn.includes('<span class="sdoc-mark sdoc-mark-warning">Never run '), "the warning mark is kept: " + warn);
+  assert(!warn.includes("!Never run"), "and its ! is not printed: " + warn);
+  const deploy = parseSdoc("# Deploy\n{!Never run {copy}x{/copy} on prod!}\nMore text.");
+  assert(deploy.nodes.length === 1 && deploy.nodes[0].title === "Deploy", "More text. stays in Deploy: " + JSON.stringify(deploy.nodes.map((n) => n.title || n.type)));
+
+  const note = renderHtmlBody("# Status\n{^Note: build is {+green+}^}");
+  assert(note.includes('<span class="sdoc-mark sdoc-mark-note">Note: build is '), note);
+
+  const item = renderHtmlBody("{[.]\n    - First item\n    {~see {+this+}~}\n}");
+  assert(item.includes("<mark") && !item.includes("~see"), "a continuation keeps its highlight: " + item);
+
+  // With nothing nested, too: this printed `!careful!` before.
+  const plain = renderHtmlBody("# H\n{!careful!}");
+  assert(plain.includes('<span class="sdoc-mark sdoc-mark-warning">careful</span>') && !plain.includes("!careful!"), plain);
+
+  // Still inline blocks: a span that ends before the line does, and a line
+  // whose first character after the brace is a marker character but which
+  // never closes as a marker.
+  assert(parseSdoc("# H\n{{+a+}}").nodes[0].children[0].text === "{+a+}");
+  assert(parseSdoc("# H\n{+5 degrees}").nodes[0].children[0].text === "+5 degrees");
+});
+
+test("escapes and a copy span's own braces, beside a marker in an inline block", () => {
+  // An escaped brace after a marker is text, so the line is still a block.
+  assert(parseSdoc("# H\n{ {+a+} \\} }").nodes[0].children[0].text === "{+a+} \\}");
+  // An escaped close does not close the marker, so its brace is stray.
+  const open = parseSdoc("# H\n{\n  { {+a\\+} }\n}");
+  const para = open.nodes[0].children.find((n) => n.type === "paragraph");
+  assert(para, "not an inline block: " + JSON.stringify(open.nodes[0].children));
+  // A copy span's text is verbatim, braces and all.
+  const copy = renderHtmlBody("# Shell\n{ Run {copy}echo ${HOME}{/copy} }");
+  assert(copy.includes('data-copy="echo ${HOME}"') && !copy.includes("{ Run"), copy);
+});
+
 // ============================================================
 console.log("\n--- K&R Brace Style ---");
 
