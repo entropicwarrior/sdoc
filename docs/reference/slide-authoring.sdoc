@@ -667,6 +667,8 @@
             # Three stages {
                 config: columns
 
+                variant: card
+
                 # Ingest @stage-ingest {
                     Reads the stream.
                 }
@@ -723,6 +725,33 @@
             box edge by half its diameter. Put one on a box at the slide margin
             and \`--check\` will report the overflow; move the anchor inboard, or
             mark the other end.
+        }
+
+        # What a line attaches to @connector-boxes
+        {
+            A connector joins the boxes the browser laid out, not the text
+            inside them, so it lands where the box is, and a line reads only as
+            clearly as the edges it meets.
+
+            **Plain columns draw no edge.** A line from one column's side to its
+            neighbour's crosses the gutter and meets nothing at either end, so
+            between two paragraphs it can read as a stray dash. The \`card\`
+            variant draws each column's edge, and the same line visibly joins
+            two boxes, which is why the example above uses it. The \`panel\`
+            variant does not help here: its panels sit 1.5px apart, which leaves
+            a line between neighbours nothing to draw.
+
+            **A stretched box moves its midpoints.** Panels, and the columns of
+            some themes, stretch to the height of their block. Then
+            \`left-center\` and \`right-center\` sit halfway down a box that may
+            be mostly empty, below the content they were meant to join, and a
+            line between two bottom edges runs along the foot of the slide. The
+            top of a box stays where it is however tall the box grows, so
+            \`top-right\` to \`top-left\` still joins two neighbours cleanly, a
+            box's padding above their first lines.
+
+            When the line is a chain of steps rather than a picture of one,
+            the \`pipeline\` layout says it without a connector at all.
         }
 
         # Shapes @connector-shapes
