@@ -427,16 +427,34 @@ img {
 /* rows */
 
 .rows { display: flex; flex-direction: column; width: 100%; }
+/* The label track is a fixed share of the row, not a share of what the value
+   leaves. Each row is its own grid and the value track is `auto`, so with the
+   label and body splitting the remainder (0.95fr and 1.05fr, as they did) a
+   long value in one row pushed that row's body left, and a numbered list with
+   values of different lengths had a ragged left edge down its body column. A
+   percentage resolves against the row's width, which every row shares, so the
+   bodies start on one line and only the body track gives way to a long value.
+   Plain tracks rather than subgrid: the Claude Slides export reads each row's
+   computed columns, and a subgridded row reports "subgrid", not widths. The
+   mono variant's label track was already fixed, so its timelines never showed
+   this. */
 .rows .row {
   display: grid;
-  grid-template-columns: 96px minmax(0, 0.95fr) minmax(0, 1.05fr) auto;
+  grid-template-columns: 96px 33% minmax(0, 1fr) auto;
   column-gap: 36px;
   align-items: start;
   padding: 27px 0 30px;
   border-top: 1.5px solid var(--sdoc-rule);
 }
 .rows .row:last-child { border-bottom: 1.5px solid var(--sdoc-rule); }
-.rows .row:not(:has(.row-index)) { grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr) auto; }
+.rows .row:not(:has(.row-index)) { grid-template-columns: 38% minmax(0, 1fr) auto; }
+/* A split pane is too narrow for a fixed label share: a long value takes all
+   its width from the body, which then runs into the value. In a pane the label
+   and body share what the value leaves, as they did before, so a pane's bodies
+   can start unevenly again but never overlap. :where() keeps these below the
+   mono and ledger variants, which come later and keep their own tracks. */
+:where(.split) .rows .row { grid-template-columns: 96px minmax(0, 0.95fr) minmax(0, 1.05fr) auto; }
+:where(.split) .rows .row:not(:has(.row-index)) { grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr) auto; }
 .row-index { margin-bottom: 0; }
 .row-label { font-size: 1.3em; font-weight: 600; line-height: 1.2; color: #111; }
 .row-body p, .row-body li { font-size: 1.05em; line-height: 1.45; }
