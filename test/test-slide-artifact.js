@@ -22,6 +22,7 @@ const {
   buildArtifact,
   fontStack,
   slideIds,
+  alignWord,
   ARTIFACT_SCRIPT,
 } = require("../src/slide-artifact.js");
 const { MEASURE_SCRIPT, harvestComplete, SENTINEL } = require("../src/slide-geometry.js");
@@ -94,6 +95,19 @@ function rejects(html, needle) {
 
 // ============================================================
 console.log("--- The subset validator: what passes ---");
+
+test("the browser's alignment spellings map to the subset's words, with no browser", () => {
+  // Chrome 158 computes flex-start as flow-start; older Chrome as flex-start.
+  // Both, and a safe or unsafe prefix, come out as the subset's start and end.
+  const cases = {
+    "flex-start": "start", "flow-start": "start", "flex-end": "end", "flow-end": "end",
+    "safe flow-start": "start", "unsafe flex-end": "end", "safe center": "center",
+    "center": "center", "space-between": "space-between", "start": "start",
+  };
+  for (const [computed, want] of Object.entries(cases)) {
+    assert(alignWord(computed) === want, `${computed} -> ${alignWord(computed)}, want ${want}`);
+  }
+});
 
 test("a slide inside the subset passes with no errors and no warnings", () => {
   const r = validateSlideHtml(`<section id="cover" style="background:#ffffff;padding:128px;display:flex;flex-direction:column;gap:32px">

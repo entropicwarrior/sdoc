@@ -1725,7 +1725,9 @@ function declarationsFor(node, ctx, inherited) {
     }
     if (isFinite(gap) && gap > 0) push("gap", `${Math.min(512, lenOf(gap, scale))}px`);
     if (s.alignItems && s.alignItems !== "normal" && s.alignItems !== "stretch") push("align-items", alignWord(s.alignItems));
-    if (s.justifyContent && s.justifyContent !== "normal" && s.justifyContent !== "flex-start") {
+    // Compared as the subset's word, so a start alignment is left out whichever
+    // spelling the browser computes it as.
+    if (s.justifyContent && s.justifyContent !== "normal" && justifyWord(s.justifyContent) !== "start") {
       push("justify-content", justifyWord(s.justifyContent));
     }
   }
@@ -2024,13 +2026,15 @@ function declarationsFor(node, ctx, inherited) {
 // computes `align-items: flex-start` as "flow-start" (and flex-end as
 // "flow-end"), which the subset does not have: every flex box a theme aligned
 // to its start was refused by the validator, and the export failed on decks
-// that had not changed. Both spellings mean the same here.
+// that had not changed. Both spellings mean the same here. A `safe` or
+// `unsafe` overflow keyword is dropped, since the subset has neither.
 const ALIGN_WORDS = { "flex-start": "start", "flex-end": "end", "flow-start": "start", "flow-end": "end" };
 function alignWord(v) {
-  return ALIGN_WORDS[v] || v;
+  const word = String(v).replace(/^(un)?safe\s+/, "");
+  return ALIGN_WORDS[word] || word;
 }
 function justifyWord(v) {
-  return ALIGN_WORDS[v] || v;
+  return alignWord(v);
 }
 
 function gridTracks(value, scale) {
@@ -3298,4 +3302,5 @@ module.exports = {
   readPreviousManifest,
   fontStack,
   slideIds,
+  alignWord,
 };
