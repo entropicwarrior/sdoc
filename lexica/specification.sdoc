@@ -196,7 +196,7 @@ Content of Section B.
                 ```
 
                 {[.]
-                    - Inline blocks must not contain unescaped `{` or `}` characters
+                    - Inline blocks must not contain unescaped `{` or `}` characters outside an inline marker (`{+…+}` and the six others) or a copy span (`{copy}…{/copy}`), which are content from open to close: `{ Holding at {+nominal+} }` is an inline block. A line that is one marker from end to end, such as `{!careful!}`, is the marker, not an inline block
                     - Multi-line blocks are always supported and sometimes clearer for longer content
                 }
             }

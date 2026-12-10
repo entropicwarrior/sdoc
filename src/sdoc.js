@@ -592,22 +592,63 @@ function parseScope(cursor) {
   return makeScopeNode(parsedHeading, blockResult.children, true, scopeStartLine, cursor.index);
 }
 
+// The marker characters of the inline braces: {+positive+}, {=neutral=},
+// {^note^}, {?caution?}, {!warning!}, {-negative-} and {~highlight~}.
+const INLINE_MARK_CHARS = new Set(["+", "=", "^", "?", "!", "-", "~"]);
+
+// Where an inline construct written with braces ends, if one starts at `i`:
+// a marker or a copy span ({copy}text{/copy}). Returns the index after it, or
+// -1. It finds the close as parseInline does, at the first unescaped one. It
+// knows nothing of code spans or emphasis, which parseInline reads first, so a
+// line that mixes them can count as a span what parseInline reads otherwise;
+// such a line printed its braces before this was added, too.
+function inlineBraceSpanEnd(text, i) {
+  if (text.startsWith("{copy}", i)) {
+    const end = findUnescaped(text, i + 6, "{/copy}");
+    return end === -1 ? -1 : end + 7;
+  }
+  const mc = text[i + 1];
+  if (INLINE_MARK_CHARS.has(mc)) {
+    const end = findUnescaped(text, i + 2, mc + "}");
+    return end === -1 ? -1 : end + 2;
+  }
+  return -1;
+}
+
 function tryParseInlineBlock(trimmed) {
   // Check if line matches pattern { ... }
   if (!trimmed.startsWith(COMMAND_SCOPE_OPEN) || !trimmed.endsWith(COMMAND_SCOPE_CLOSE)) {
     return null;
   }
 
+  // A line that is one marker or copy span from end to end, `{!careful!}`, is
+  // that span: its outer braces are the marker's own. Read as an inline block
+  // it printed `!careful!` with no mark, and with a span nested inside it, it
+  // took the line out of the paragraph it belonged to.
+  if (inlineBraceSpanEnd(trimmed, 0) === trimmed.length) {
+    return null;
+  }
+
   // Extract content between { and }
   const content = trimmed.slice(1, -1).trim();
 
-  // Check for nested braces - if there are any unescaped { or }, this isn't a simple inline block
+  // Check for nested braces - if there are any unescaped { or }, this isn't a simple inline block.
+  // Braces that belong to an inline marker or copy span are content, not
+  // structure: without this, `{ Holding at {+nominal+} }` became a paragraph
+  // showing its own braces.
   let depth = 0;
   let i = 0;
   while (i < content.length) {
     if (content[i] === "\\" && i + 1 < content.length && ESCAPABLE.has(content[i + 1])) {
       i += 2;
       continue;
+    }
+    if (content[i] === "{") {
+      const end = inlineBraceSpanEnd(content, i);
+      if (end !== -1) {
+        i = end;
+        continue;
+      }
     }
     if (content[i] === "{" || content[i] === "}") {
       depth++;
@@ -2450,8 +2491,10 @@ function renderTable(table) {
 
   // Copy icon appended to body cells in a `copy` directive column. data-copy
   // carries the raw cell text so the shared copy handler copies it verbatim.
+  // An empty cell gets none: a totals row in a copy column otherwise carried a
+  // button that copied nothing.
   function copyBtn(cell, c) {
-    if (!colCopy[c]) return "";
+    if (!colCopy[c] || !cell.trim()) return "";
     return ` <button class="sdoc-copy-btn sdoc-copy-inline" data-copy="${escapeAttr(cell.trim())}" title="Copy">⧉</button>`;
   }
   const classes = ["sdoc-table"];

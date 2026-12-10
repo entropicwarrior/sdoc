@@ -172,6 +172,77 @@ test("empty inline block", () => {
   assert(r.nodes[0].children.length === 0);
 });
 
+test("an inline block may hold an inline marker or copy span", () => {
+  // Their braces are content, not structure. Without this the line became a
+  // paragraph that printed its own braces.
+  const marker = parseSdoc("# Morale\n{ Holding at {+nominal+} }");
+  assert(marker.errors.length === 0);
+  assert(marker.nodes[0].children[0].text === "Holding at {+nominal+}",
+    "the marker is kept as content: " + JSON.stringify(marker.nodes[0].children[0]));
+  const html = renderHtmlBody("# Morale\n{ Holding at {+nominal+} }");
+  assert(html.includes('<span class="sdoc-mark sdoc-mark-positive">nominal</span>'), "and renders as a marker");
+  assert(!html.includes("{ Holding"), "with no literal braces: " + html);
+
+  const copy = parseSdoc("# Key\n{ {copy}AB-12{/copy} }");
+  assert(copy.nodes[0].children[0].text === "{copy}AB-12{/copy}", JSON.stringify(copy.nodes[0].children[0]));
+
+  // Every one of the seven marker characters.
+  for (const c of ["+", "=", "^", "?", "!", "-", "~"]) {
+    const r = parseSdoc(`# M\n{ a {${c}b${c}} c }`);
+    assert(r.nodes[0].children[0].text === `a {${c}b${c}} c`, `marker ${c}: ` + JSON.stringify(r.nodes[0].children[0]));
+  }
+});
+
+test("an inline block with a stray brace is still not one", () => {
+  // Only braces the inline parser would consume are allowed; anything else
+  // leaves the line a paragraph, as the specification says.
+  const r = parseSdoc("# Bad\n{\n  { a { b }\n}");
+  const para = r.nodes[0].children.find((n) => n.type === "paragraph");
+  assert(para && para.text === "{ a { b }", JSON.stringify(r.nodes[0].children));
+  // An unclosed marker is not a marker, so its brace still counts.
+  const open = parseSdoc("# Open\n{\n  { a {+b }\n}");
+  const p2 = open.nodes[0].children.find((n) => n.type === "paragraph");
+  assert(p2 && p2.text === "{ a {+b }", JSON.stringify(open.nodes[0].children));
+});
+
+test("a line that is one marker from end to end is the marker, not an inline block", () => {
+  // Its outer braces are the marker's. After a heading, after a list item and
+  // as a list continuation, it stays a marked line in the paragraph or item.
+  const warn = renderHtmlBody("# Deploy\n{!Never run {copy}x{/copy} on prod!}\nMore text.");
+  assert(warn.includes('<span class="sdoc-mark sdoc-mark-warning">Never run '), "the warning mark is kept: " + warn);
+  assert(!warn.includes("!Never run"), "and its ! is not printed: " + warn);
+  const deploy = parseSdoc("# Deploy\n{!Never run {copy}x{/copy} on prod!}\nMore text.");
+  assert(deploy.nodes.length === 1 && deploy.nodes[0].title === "Deploy", "More text. stays in Deploy: " + JSON.stringify(deploy.nodes.map((n) => n.title || n.type)));
+
+  const note = renderHtmlBody("# Status\n{^Note: build is {+green+}^}");
+  assert(note.includes('<span class="sdoc-mark sdoc-mark-note">Note: build is '), note);
+
+  const item = renderHtmlBody("{[.]\n    - First item\n    {~see {+this+}~}\n}");
+  assert(item.includes("<mark") && !item.includes("~see"), "a continuation keeps its highlight: " + item);
+
+  // With nothing nested, too: this printed `!careful!` before.
+  const plain = renderHtmlBody("# H\n{!careful!}");
+  assert(plain.includes('<span class="sdoc-mark sdoc-mark-warning">careful</span>') && !plain.includes("!careful!"), plain);
+
+  // Still inline blocks: a span that ends before the line does, and a line
+  // whose first character after the brace is a marker character but which
+  // never closes as a marker.
+  assert(parseSdoc("# H\n{{+a+}}").nodes[0].children[0].text === "{+a+}");
+  assert(parseSdoc("# H\n{+5 degrees}").nodes[0].children[0].text === "+5 degrees");
+});
+
+test("escapes and a copy span's own braces, beside a marker in an inline block", () => {
+  // An escaped brace after a marker is text, so the line is still a block.
+  assert(parseSdoc("# H\n{ {+a+} \\} }").nodes[0].children[0].text === "{+a+} \\}");
+  // An escaped close does not close the marker, so its brace is stray.
+  const open = parseSdoc("# H\n{\n  { {+a\\+} }\n}");
+  const para = open.nodes[0].children.find((n) => n.type === "paragraph");
+  assert(para, "not an inline block: " + JSON.stringify(open.nodes[0].children));
+  // A copy span's text is verbatim, braces and all.
+  const copy = renderHtmlBody("# Shell\n{ Run {copy}echo ${HOME}{/copy} }");
+  assert(copy.includes('data-copy="echo ${HOME}"') && !copy.includes("{ Run"), copy);
+});
+
 // ============================================================
 console.log("\n--- K&R Brace Style ---");
 
@@ -5098,6 +5169,14 @@ test("copy directive combines with alignment/format in the same row", () => {
 test("headerless table supports a copy directive row", () => {
   const html = renderHtmlBody("{[table headerless]\n   | copy\n  Gene | ACGTGGCA\n}");
   assert(html.includes('data-copy="ACGTGGCA"'), "copy applied in headerless table");
+});
+
+test("an empty cell in a copy column gets no copy button", () => {
+  // A totals row leaves the copy column empty; a button there copied nothing.
+  const html = renderHtmlBody("{[table]\n  Gene | Sequence\n       | copy\n  BRCA1 | ACGTGGCA\n  **All** | \n}");
+  assert(html.includes('data-copy="ACGTGGCA"'), "the filled cell keeps its button");
+  assert(!html.includes('data-copy=""'), "the empty cell has none: " + html);
+  assert((html.match(/sdoc-copy-btn/g) || []).length === 1, "exactly one button");
 });
 
 // ============================================================
