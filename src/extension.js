@@ -47,6 +47,58 @@ function removePreview(key, panel) {
   if (!set.size) panels.delete(key);
 }
 
+// The panels VS Code made for the preview editor, as against the ones
+// showPreview makes. VS Code owns their lifetime: it re-resolves them when the
+// file is renamed, and never moves them on our behalf.
+const editorPanels = new WeakSet();
+
+// Whether a text tab for the file is open, showing or not.
+function hasTextTab(key) {
+  return vscode.window.tabGroups.all.some((group) =>
+    group.tabs.some((tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === key));
+}
+
+// A file's problems are listed while it is open somewhere, as text or as a
+// preview, and cleared when the last of those closes.
+function clearProblemsIfClosed(uri) {
+  const key = uri.toString();
+  if (diagnosticCollection && !panels.has(key) && !hasTextTab(key)) diagnosticCollection.delete(uri);
+}
+
+// The file under a preview has changed on disk: render it again.
+const fsDebouncers = new Map();
+function previewFileChanged(uri) {
+  const key = uri.toString();
+  if (!panels.has(key)) return;
+  if (fsDebouncers.has(key)) clearTimeout(fsDebouncers.get(key));
+  fsDebouncers.set(key, setTimeout(() => {
+    fsDebouncers.delete(key);
+    includeCache.clear();
+    vscode.workspace.openTextDocument(uri).then((doc) => {
+      updatePreview(doc);
+      updateDiagnostics(doc, true);
+    }, () => {});
+  }, 200));
+}
+
+// The file under a preview has gone. A tool that saves by writing a new file
+// and renaming it over the old one deletes it for a moment, so a preview to
+// the side is closed only if the file is still gone shortly after. The preview
+// editor is left to VS Code, which keeps an editor of a deleted file open.
+function previewFileDeleted(uri) {
+  setTimeout(() => {
+    const key = uri.toString();
+    if (!panels.has(key)) return;
+    if (fs.existsSync(uri.fsPath)) {
+      previewFileChanged(uri);
+      return;
+    }
+    for (const panel of previewsOf(key)) {
+      if (!editorPanels.has(panel)) panel.dispose();
+    }
+  }, 500);
+}
+
 let activeServer = null;  // { server, port, rootDir }
 let statusBarItem = null;
 const includeCache = new Map();
@@ -299,6 +351,7 @@ function activate(context) {
   context.subscriptions.push(
     vscode.window.registerCustomEditorProvider(PREVIEW_EDITOR_VIEW_TYPE, {
       resolveCustomTextEditor(document, panel) {
+        editorPanels.add(panel);
         panel.webview.options = { enableScripts: true, localResourceRoots: previewRoots(document) };
         return attachPreview(document, panel);
       }
@@ -466,34 +519,46 @@ function activate(context) {
   // onDidChangeTextDocument only fires for edits through VS Code's TextDocument
   // API — direct disk writes are invisible to it. The FileSystemWatcher uses OS
   // file notifications (FSEvents on macOS) so it is lightweight.
+  // It watches the workspace's folders only; attachPreview watches a file
+  // outside them. A replace that shows as a delete and a create counts as a
+  // change.
   const fsWatcher = vscode.workspace.createFileSystemWatcher("**/*.sdoc");
-  const fsDebouncers = new Map();
-  fsWatcher.onDidChange((uri) => {
-    const key = uri.toString();
-    if (!panels.has(key)) return;
-    if (fsDebouncers.has(key)) clearTimeout(fsDebouncers.get(key));
-    fsDebouncers.set(key, setTimeout(() => {
-      fsDebouncers.delete(key);
-      includeCache.clear();
-      vscode.workspace.openTextDocument(uri).then((doc) => {
-        updatePreview(doc);
-        updateDiagnostics(doc, true);
-      });
-    }, 200));
-  });
+  fsWatcher.onDidChange(previewFileChanged);
+  fsWatcher.onDidCreate(previewFileChanged);
+  fsWatcher.onDidDelete(previewFileDeleted);
   context.subscriptions.push(fsWatcher);
 
-  // A closed source tab takes its problems with it, and nothing else: its
-  // preview stays open, as the Markdown preview does, and keeps following the
-  // file on disk through the watcher above. onDidChangeTabs rather than
+  // A file renamed in VS Code, or a folder holding it: a preview to the side
+  // follows it to its new name, as its source tab does. (The preview editor is
+  // re-resolved by VS Code.) A rename outside VS Code reaches the watcher as a
+  // delete, and closes the preview.
+  context.subscriptions.push(
+    vscode.workspace.onDidRenameFiles((event) => {
+      for (const { oldUri, newUri } of event.files) {
+        const from = oldUri.toString();
+        for (const { key, panel } of allPreviews()) {
+          if (editorPanels.has(panel) || (key !== from && !key.startsWith(from + "/"))) continue;
+          const moved = vscode.Uri.parse(newUri.toString() + key.slice(from.length));
+          const column = panel.viewColumn;
+          panel.dispose();
+          if (path.extname(moved.fsPath) !== ".sdoc") continue;
+          vscode.workspace.openTextDocument(moved).then((doc) => {
+            if (!panels.has(doc.uri.toString())) showPreview(doc, column, true);
+          }, () => {});
+        }
+      }
+    })
+  );
+
+  // A closed source tab leaves its preview open, as the Markdown preview does,
+  // and the preview keeps following the file on disk through the watchers. The
+  // file's problems go when the last of its tabs and previews does. onDidChangeTabs rather than
   // onDidCloseTextDocument, which also fires when VS Code unloads an idle
   // document that is still open in a tab.
   context.subscriptions.push(
     vscode.window.tabGroups.onDidChangeTabs((event) => {
       for (const tab of event.closed) {
-        if (tab.input instanceof vscode.TabInputText && diagnosticCollection) {
-          diagnosticCollection.delete(tab.input.uri);
-        }
+        if (tab.input instanceof vscode.TabInputText) clearProblemsIfClosed(tab.input.uri);
       }
     })
   );
@@ -593,11 +658,24 @@ function deactivate() {
   stopServer();
 }
 
-function showPreview(document, viewColumn) {
-  const existing = previewsOf(document.uri.toString())[0];
+function showPreview(document, viewColumn, preserveFocus) {
+  const previews = previewsOf(document.uri.toString());
 
-  if (existing) {
-    existing.reveal(viewColumn, true);
+  // A preview to the side is brought to where it is asked for, as before.
+  const side = previews.find((panel) => !editorPanels.has(panel));
+  if (side) {
+    side.reveal(viewColumn, true);
+    updatePreview(document);
+    return;
+  }
+  // The preview editor is shown where it is, never moved: it is the file's
+  // editor, and moving it can take its column with it. Only when a preview
+  // beside is asked for and the preview editor is behind the active tab does
+  // the document get a second preview, to the side.
+  const editor = previews[0];
+  const here = vscode.window.tabGroups.activeTabGroup.viewColumn;
+  if (editor && !(viewColumn === vscode.ViewColumn.Beside && editor.viewColumn === here)) {
+    editor.reveal(editor.viewColumn, true);
     updatePreview(document);
     return;
   }
@@ -605,7 +683,7 @@ function showPreview(document, viewColumn) {
   const panel = vscode.window.createWebviewPanel(
     PREVIEW_VIEW_TYPE,
     buildTitle(document.uri),
-    viewColumn ?? vscode.ViewColumn.Active,
+    { viewColumn: viewColumn ?? vscode.ViewColumn.Active, preserveFocus: Boolean(preserveFocus) },
     {
       enableScripts: true,
       retainContextWhenHidden: true,
@@ -637,7 +715,19 @@ function attachPreview(document, panel) {
   });
   panel.onDidDispose(() => {
     removePreview(key, panel);
+    clearProblemsIfClosed(document.uri);
   });
+  // The workspace watcher sees only the workspace's folders. A file outside
+  // them (one VS Code was opened on from the file manager, say) gets a watcher
+  // of its own for as long as this preview is open.
+  if (document.uri.scheme === "file" && !vscode.workspace.getWorkspaceFolder(document.uri)) {
+    const own = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(vscode.Uri.file(path.dirname(document.uri.fsPath)), path.basename(document.uri.fsPath)));
+    own.onDidChange(previewFileChanged);
+    own.onDidCreate(previewFileChanged);
+    own.onDidDelete(previewFileDeleted);
+    panel.onDidDispose(() => own.dispose());
+  }
   addPreview(key, panel);
   return renderPreview(document, panel);
 }
@@ -699,14 +789,18 @@ function navigateToLine(document, line, panel) {
   });
 }
 
-// Where a preview opens its source: the column it is already open in, so a
-// click does not open a second copy beside the first; otherwise the first
-// column, unless the preview is there itself (the preview editor, or a closed
-// source's preview), when it goes beside it rather than over it.
+// Where a preview opens its source: where it is already open, showing or in a
+// tab behind another (the preview opened over it, say), so a click never opens
+// a second copy; otherwise the first column, unless the preview is there
+// itself (the preview editor, or a closed source's preview), when it goes
+// beside it rather than over it.
 function sourceColumn(uri, panel) {
   const key = uri.toString();
   const open = vscode.window.visibleTextEditors.find((editor) => editor.document.uri.toString() === key);
   if (open) return open.viewColumn;
+  const group = vscode.window.tabGroups.all.find((g) =>
+    g.tabs.some((tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === key));
+  if (group) return group.viewColumn;
   return panel && panel.viewColumn === vscode.ViewColumn.One ? vscode.ViewColumn.Beside : vscode.ViewColumn.One;
 }
 
@@ -760,8 +854,9 @@ function updatePreview(document) {
 }
 
 async function renderPreview(document, panel) {
-  // The tab's name, for the preview editor too: "SDOC Preview: name.sdoc"
-  // tells it from the source when both are open.
+  // The tab's name. Recent VS Code names the preview editor's tab with it too,
+  // which tells it from the source when both are open; older versions use the
+  // file's name there.
   panel.title = buildTitle(document.uri);
   panel.webview.html = await buildHtml(document, panel.title, panel.webview);
 }
@@ -1237,7 +1332,7 @@ function rewriteHighlightScript(html, webview) {
 
 function updateAllPreviews() {
   for (const key of panels.keys()) {
-    vscode.workspace.openTextDocument(vscode.Uri.parse(key)).then(updatePreview);
+    vscode.workspace.openTextDocument(vscode.Uri.parse(key)).then(updatePreview, () => {});
   }
 }
 

@@ -81,7 +81,7 @@ code --install-extension dist/sdoc-*.vsix
 }
         ```
 
-        It applies everywhere VS Code opens a file: its own explorer, Quick Open, and a double-click in Finder or File Explorer when VS Code is what opens `.sdoc` files there. VS Code cannot tell these apart, which is why it is a setting you choose rather than the default. To edit, use **SDOC: Open Source**, or click any block in the preview to open the source at that line. Diffs stay text (from VS Code 1.132). To go back, choose **Text Editor** the same way, or remove the setting.
+        It applies everywhere VS Code opens a file: its own explorer, Quick Open, and a double-click in Finder or File Explorer when VS Code is what opens `.sdoc` files there. VS Code cannot tell these apart, which is why it is a setting you choose rather than the default. To edit, use **SDOC: Open Source**, or click any block in the preview to open the source at that line. From VS Code 1.129, diffs stay text; in older versions a diff of a `.sdoc` file opens as two previews side by side. To go back, choose **Text Editor** the same way, or remove the setting.
     }
 
     # Interactive Preview
