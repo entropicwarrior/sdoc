@@ -448,6 +448,13 @@ img {
 }
 .rows .row:last-child { border-bottom: 1.5px solid var(--sdoc-rule); }
 .rows .row:not(:has(.row-index)) { grid-template-columns: 38% minmax(0, 1fr) auto; }
+/* A split pane is too narrow for a fixed label share: a long value takes all
+   its width from the body, which then runs into the value. In a pane the label
+   and body share what the value leaves, as they did before, so a pane's bodies
+   can start unevenly again but never overlap. :where() keeps these below the
+   mono and ledger variants, which come later and keep their own tracks. */
+:where(.split) .rows .row { grid-template-columns: 96px minmax(0, 0.95fr) minmax(0, 1.05fr) auto; }
+:where(.split) .rows .row:not(:has(.row-index)) { grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr) auto; }
 .row-index { margin-bottom: 0; }
 .row-label { font-size: 1.3em; font-weight: 600; line-height: 1.2; color: #111; }
 .row-body p, .row-body li { font-size: 1.05em; line-height: 1.45; }
