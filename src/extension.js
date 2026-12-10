@@ -426,22 +426,16 @@ function activate(context) {
   });
   context.subscriptions.push(fsWatcher);
 
-  // Use onDidChangeTabs to detect actual tab closures — onDidCloseTextDocument
-  // also fires when VS Code silently unloads documents from memory during idle,
-  // which would incorrectly dispose preview panels.
+  // A closed source tab takes its problems with it, and nothing else: its
+  // preview stays open, as the Markdown preview does, and keeps following the
+  // file on disk through the watcher above. onDidChangeTabs rather than
+  // onDidCloseTextDocument, which also fires when VS Code unloads an idle
+  // document that is still open in a tab.
   context.subscriptions.push(
     vscode.window.tabGroups.onDidChangeTabs((event) => {
       for (const tab of event.closed) {
-        if (tab.input instanceof vscode.TabInputText) {
-          const uriStr = tab.input.uri.toString();
-          const panel = panels.get(uriStr);
-          if (panel) {
-            panel.dispose();
-            panels.delete(uriStr);
-          }
-          if (diagnosticCollection) {
-            diagnosticCollection.delete(tab.input.uri);
-          }
+        if (tab.input instanceof vscode.TabInputText && diagnosticCollection) {
+          diagnosticCollection.delete(tab.input.uri);
         }
       }
     })
@@ -672,7 +666,10 @@ function revealSourceLine(document, line) {
   if (!syncSettings().scrollEditor) return;
   const editors = editorsShowing(document);
   if (!editors.length || !(line > 0)) return;
-  const index = Math.max(0, Math.min(document.lineCount - 1, Math.floor(line) - 1));
+  // The editor's document, not the one the preview was opened with: that one
+  // is stale once its tab has been closed and the file reopened.
+  const lineCount = editors[0].document.lineCount;
+  const index = Math.max(0, Math.min(lineCount - 1, Math.floor(line) - 1));
   revealedByPreview.set(document.uri.toString(), Date.now());
   for (const editor of editors) {
     editor.revealRange(new vscode.Range(index, 0, index, 0), vscode.TextEditorRevealType.AtTop);

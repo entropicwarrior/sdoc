@@ -60,7 +60,7 @@ code --install-extension dist/sdoc-*.vsix
             - **SDOC: Open Preview to the Side** for a side-by-side view
         }
 
-        The preview updates live as you edit.
+        The preview updates live as you edit. It stays open when you close the source, and it follows the file as it changes on disk, so edits made outside VS Code (by an agent, say) still show.
     }
 
     # Interactive Preview
