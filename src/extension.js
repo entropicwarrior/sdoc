@@ -10,9 +10,42 @@ const { buildKnowledgeSkeleton } = require("./knowledge-template");
 const { PREVIEW_SYNC_SCRIPT } = require("./preview-sync");
 
 const PREVIEW_VIEW_TYPE = "sdoc.preview";
+// The preview as an editor of the file itself: offered by Reopen Editor With,
+// and what opens a .sdoc file for a user who makes it the default for *.sdoc
+// (workbench.editorAssociations) — then a file opened from the OS's file
+// manager opens as its preview. Opt-in (priority "option" in package.json),
+// because VS Code cannot tell that open from a click in its own explorer.
+const PREVIEW_EDITOR_VIEW_TYPE = "sdoc.previewEditor";
 const CONFIG_FILENAME = "sdoc.config.json";
 
+// Every open preview, by document uri. A document can have more than one: the
+// preview editor and a preview to the side of the source, say. A preview lives
+// until it is closed itself; closing the source leaves it open.
 const panels = new Map();
+
+function previewsOf(key) {
+  return Array.from(panels.get(key) || []);
+}
+
+function allPreviews() {
+  const all = [];
+  for (const [key, set] of panels) {
+    for (const panel of set) all.push({ key, panel });
+  }
+  return all;
+}
+
+function addPreview(key, panel) {
+  if (!panels.has(key)) panels.set(key, new Set());
+  panels.get(key).add(panel);
+}
+
+function removePreview(key, panel) {
+  const set = panels.get(key);
+  if (!set) return;
+  set.delete(panel);
+  if (!set.size) panels.delete(key);
+}
 
 let activeServer = null;  // { server, port, rootDir }
 let statusBarItem = null;
@@ -51,6 +84,15 @@ function activate(context) {
     if (!uri) return;
     const document = await vscode.workspace.openTextDocument(uri);
     showPreview(document, vscode.ViewColumn.Active);
+  });
+
+  // The preview's "Open Source": the text of the active preview's document,
+  // where it is already open, or else in a column beside the preview.
+  const showSourceCommand = vscode.commands.registerCommand("sdoc.showSource", () => {
+    const active = allPreviews().find(({ panel }) => panel.active);
+    if (!active) return;
+    const uri = vscode.Uri.parse(active.key);
+    vscode.window.showTextDocument(uri, { viewColumn: sourceColumn(uri, active.panel), preserveFocus: false });
   });
 
   // Export commands accept the renderer's signpost options when invoked
@@ -248,7 +290,20 @@ function activate(context) {
     await vscode.workspace.applyEdit(editBuilder);
   });
 
-  context.subscriptions.push(previewCommand, previewToSideCommand, previewFromExplorerCommand, exportHtmlCommand, exportPdfCommand, openInBrowserCommand, browseDocsCommand, newKnowledgeFileCommand, generateAboutCommand);
+  context.subscriptions.push(previewCommand, previewToSideCommand, previewFromExplorerCommand, showSourceCommand, exportHtmlCommand, exportPdfCommand, openInBrowserCommand, browseDocsCommand, newKnowledgeFileCommand, generateAboutCommand);
+
+  // VS Code hands over the document and a panel; the rest is any preview's.
+  // Opening the source from here (Open Source, or a click on a block) goes
+  // through showTextDocument, which always opens the text editor, whatever the
+  // user has made the default for *.sdoc.
+  context.subscriptions.push(
+    vscode.window.registerCustomEditorProvider(PREVIEW_EDITOR_VIEW_TYPE, {
+      resolveCustomTextEditor(document, panel) {
+        panel.webview.options = { enableScripts: true, localResourceRoots: previewRoots(document) };
+        return attachPreview(document, panel);
+      }
+    }, { webviewOptions: { retainContextWhenHidden: true } })
+  );
 
   context.subscriptions.push(
     vscode.languages.registerDocumentSymbolProvider("sdoc", {
@@ -356,12 +411,14 @@ function activate(context) {
       const document = event.textEditor.document;
       if (document.languageId !== "sdoc") return;
       const key = document.uri.toString();
-      const panel = panels.get(key);
-      if (!panel || !event.visibleRanges.length) return;
+      const previews = previewsOf(key);
+      if (!previews.length || !event.visibleRanges.length) return;
       if (!syncSettings().scrollPreview) return;
       const ours = revealedByPreview.get(key);
       if (ours && Date.now() - ours < SYNC_ECHO_MS) return;
-      panel.webview.postMessage({ type: "scrollToLine", line: event.visibleRanges[0].start.line + 1 });
+      for (const panel of previews) {
+        panel.webview.postMessage({ type: "scrollToLine", line: event.visibleRanges[0].start.line + 1 });
+      }
     })
   );
 
@@ -531,27 +588,18 @@ function findWarningRange(document, lines, warning) {
 }
 
 function deactivate() {
-  panels.forEach((panel) => panel.dispose());
+  allPreviews().forEach(({ panel }) => panel.dispose());
   panels.clear();
   stopServer();
 }
 
 function showPreview(document, viewColumn) {
-  const key = document.uri.toString();
-  const existing = panels.get(key);
+  const existing = previewsOf(document.uri.toString())[0];
 
   if (existing) {
     existing.reveal(viewColumn, true);
     updatePreview(document);
     return;
-  }
-
-  const workspaceFolder = vscode.workspace.getWorkspaceFolder(document.uri);
-  const docDir = vscode.Uri.file(path.dirname(document.uri.fsPath));
-  const vendorDir = vscode.Uri.file(path.join(__dirname, "..", "vendor"));
-  const localRoots = [docDir, vendorDir];
-  if (workspaceFolder) {
-    localRoots.push(workspaceFolder.uri);
   }
 
   const panel = vscode.window.createWebviewPanel(
@@ -561,26 +609,43 @@ function showPreview(document, viewColumn) {
     {
       enableScripts: true,
       retainContextWhenHidden: true,
-      localResourceRoots: localRoots
+      localResourceRoots: previewRoots(document)
     }
   );
-
-  panel.webview.onDidReceiveMessage((message) => {
-    handleWebviewMessage(message, document);
-  });
-
-  panel.onDidDispose(() => {
-    panels.delete(key);
-  });
-
-  panels.set(key, panel);
-  updatePreview(document);
+  attachPreview(document, panel);
 }
 
-function handleWebviewMessage(message, document) {
+// What a preview's webview may load: the document's folder, the bundled
+// renderers, and the workspace.
+function previewRoots(document) {
+  const workspaceFolder = vscode.workspace.getWorkspaceFolder(document.uri);
+  const roots = [
+    vscode.Uri.file(path.dirname(document.uri.fsPath)),
+    vscode.Uri.file(path.join(__dirname, "..", "vendor"))
+  ];
+  if (workspaceFolder) roots.push(workspaceFolder.uri);
+  return roots;
+}
+
+// A panel becomes a preview of the document: it is rendered now and on every
+// change, and its clicks and scrolls reach the source. Either kind of panel,
+// the one showPreview makes or the one VS Code gives the preview editor.
+function attachPreview(document, panel) {
+  const key = document.uri.toString();
+  panel.webview.onDidReceiveMessage((message) => {
+    handleWebviewMessage(message, document, panel);
+  });
+  panel.onDidDispose(() => {
+    removePreview(key, panel);
+  });
+  addPreview(key, panel);
+  return renderPreview(document, panel);
+}
+
+function handleWebviewMessage(message, document, panel) {
   switch (message.type) {
     case "navigateToLine":
-      navigateToLine(document, message.line);
+      navigateToLine(document, message.line, panel);
       break;
     case "revealLine":
       revealSourceLine(document, message.line);
@@ -613,8 +678,7 @@ function openLink(href, document) {
       if (fragment) {
         // Give the webview a moment to render, then scroll to the fragment
         setTimeout(() => {
-          const panel = panels.get(doc.uri.toString());
-          if (panel) {
+          for (const panel of previewsOf(doc.uri.toString())) {
             panel.webview.postMessage({ type: "scrollToId", id: fragment });
           }
         }, 300);
@@ -624,18 +688,26 @@ function openLink(href, document) {
   );
 }
 
-function navigateToLine(document, line) {
+function navigateToLine(document, line, panel) {
   const lineIndex = Math.max(0, line - 1);
   const position = new vscode.Position(lineIndex, 0);
   const selection = new vscode.Selection(position, position);
-  // The column the source is already open in, so a click does not open a
-  // second copy of it beside the first.
-  const open = editorsShowing(document)[0];
   vscode.window.showTextDocument(document.uri, {
-    viewColumn: open ? open.viewColumn : vscode.ViewColumn.One,
+    viewColumn: sourceColumn(document.uri, panel),
     selection,
     preserveFocus: false
   });
+}
+
+// Where a preview opens its source: the column it is already open in, so a
+// click does not open a second copy beside the first; otherwise the first
+// column, unless the preview is there itself (the preview editor, or a closed
+// source's preview), when it goes beside it rather than over it.
+function sourceColumn(uri, panel) {
+  const key = uri.toString();
+  const open = vscode.window.visibleTextEditors.find((editor) => editor.document.uri.toString() === key);
+  if (open) return open.viewColumn;
+  return panel && panel.viewColumn === vscode.ViewColumn.One ? vscode.ViewColumn.Beside : vscode.ViewColumn.One;
 }
 
 // ---- Scroll sync (src/preview-sync.js does the mapping) -------------------
@@ -683,12 +755,13 @@ function editorTopLine(document) {
   return editor.visibleRanges[0].start.line + 1;
 }
 
-async function updatePreview(document) {
-  const key = document.uri.toString();
-  const panel = panels.get(key);
-  if (!panel) {
-    return;
-  }
+function updatePreview(document) {
+  return Promise.all(previewsOf(document.uri.toString()).map((panel) => renderPreview(document, panel)));
+}
+
+async function renderPreview(document, panel) {
+  // The tab's name, for the preview editor too: "SDOC Preview: name.sdoc"
+  // tells it from the source when both are open.
   panel.title = buildTitle(document.uri);
   panel.webview.html = await buildHtml(document, panel.title, panel.webview);
 }
@@ -1163,12 +1236,8 @@ function rewriteHighlightScript(html, webview) {
 }
 
 function updateAllPreviews() {
-  for (const [key, panel] of panels.entries()) {
-    const uri = vscode.Uri.parse(key);
-    vscode.workspace.openTextDocument(uri).then(async (doc) => {
-      panel.title = buildTitle(uri);
-      panel.webview.html = await buildHtml(doc, panel.title, panel.webview);
-    });
+  for (const key of panels.keys()) {
+    vscode.workspace.openTextDocument(vscode.Uri.parse(key)).then(updatePreview);
   }
 }
 
@@ -1282,10 +1351,9 @@ function readJson(filePath) {
 }
 
 function getActivePreviewDocument() {
-  for (const [key, panel] of panels.entries()) {
-    if (panel.active) {
-      return vscode.workspace.openTextDocument(vscode.Uri.parse(key));
-    }
+  const active = allPreviews().find(({ panel }) => panel.active);
+  if (active) {
+    return vscode.workspace.openTextDocument(vscode.Uri.parse(active.key));
   }
   // Fall back to the active editor if it's an .sdoc file
   const editor = vscode.window.activeTextEditor;

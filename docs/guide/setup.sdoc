@@ -60,7 +60,28 @@ code --install-extension dist/sdoc-*.vsix
             - **SDOC: Open Preview to the Side** for a side-by-side view
         }
 
-        The preview updates live as you edit. It stays open when you close the source, and it follows the file as it changes on disk, so edits made outside VS Code (by an agent, say) still show.
+        The preview updates live as you edit. It stays open when you close the source, and it follows the file as it changes on disk, so edits made outside VS Code (by an agent, say) still show. To get the source back, use **SDOC: Open Source**, the button in the preview's title bar. It opens the text beside the preview.
+    }
+
+    # Opening Files as Their Preview @open-as-preview
+    {
+        A `.sdoc` file opens as text. To have it open as its preview instead, make the preview the default editor for `*.sdoc`:
+
+        {[#]
+            1. Open any `.sdoc` file
+            2. Run **View: Reopen Editor With...** from the Command Palette
+            3. Choose **Configure default editor for '*.sdoc'...**, then **SDOC Preview**
+        }
+
+        Or add this to your settings:
+
+        ```json
+"workbench.editorAssociations": {
+    "*.sdoc": "sdoc.previewEditor"
+}
+        ```
+
+        It applies everywhere VS Code opens a file: its own explorer, Quick Open, and a double-click in Finder or File Explorer when VS Code is what opens `.sdoc` files there. VS Code cannot tell these apart, which is why it is a setting you choose rather than the default. To edit, use **SDOC: Open Source**, or click any block in the preview to open the source at that line. Diffs stay text (from VS Code 1.132). To go back, choose **Text Editor** the same way, or remove the setting.
     }
 
     # Interactive Preview

@@ -49,6 +49,8 @@ code --install-extension dist/sdoc-*.vsix
 
 Open any `.sdoc` file and click the preview icon in the editor title bar, or run **SDOC: Open Preview to the Side** from the Command Palette.
 
+To have `.sdoc` files open as their preview, including on a double-click in Finder or File Explorer, make **SDOC Preview** the default editor for `*.sdoc`: run **View: Reopen Editor With...**, then **Configure default editor for '*.sdoc'...** ([details](docs/guide/setup.sdoc#open-as-preview)).
+
 ### Build slides
 
 ```bash
