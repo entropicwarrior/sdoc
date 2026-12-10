@@ -237,7 +237,7 @@ should be evaluated against.
 
 **Testing:**
 - No test framework — tests are plain Node scripts with assert helpers
-- Run the fast suites — no browser, about a second, 849 tests:
+- Run the fast suites — no browser, about a second, 854 tests:
   `npm test`
 - Run the browser-gated ones too (about 45 seconds, needs Chrome; each suite runs its
   browser tests one at a time, since starting them together froze the machine — one
@@ -253,7 +253,7 @@ should be evaluated against.
   makes comes from `tempDir()` (test/tempdir.js), which removes it on exit
 - Before committing anything that touches the parser, the renderer or an
   exporter, run `npm run test:all`. `npm test` alone does not cover slides.
-  (849 fast + 391 browser = 1240 as of v0.9.0)
+  (854 fast + 394 browser = 1248 as of v0.10.0)
 - Python binding: `python3 bindings/python/test/test_binding.py` (needs `node`, and
   `setuptools` for the wheel test — Python 3.12+ no longer bundles it)
 - Tests exit non-zero on failure
