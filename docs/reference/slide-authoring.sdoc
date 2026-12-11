@@ -119,6 +119,12 @@
             \`skills/sdoc-artifact/\` publishes as a Claude Slides artifact.
             See [Claude Slides Export](#artifact).
 
+            Every build records what it was made from (the deck's commit, the
+            sdoc version, the hash of every theme file and stylesheet, and the
+            Chrome build) in the file it writes, and prints it. \`node
+            tools/provenance.js deck.pdf\` reads it back. See
+            [Provenance](cli.sdoc#provenance).
+
             To choose what happens when the window is not the slide's shape:
 
             ```

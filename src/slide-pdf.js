@@ -51,6 +51,48 @@ function findChrome() {
   return null;
 }
 
+// The name and full version of the browser at `chromePath` (findChrome()'s
+// when omitted), as "Google Chrome 158.0.8127.108", or null when it cannot
+// be told. Read from files where the platform keeps it, so finding out costs
+// no browser launch: the bundle's Info.plist on macOS, and on Windows the
+// folder named for the version beside chrome.exe, since `chrome.exe
+// --version` prints nothing there. Elsewhere `--version` prints exactly this.
+// On Windows an update that is staged but not yet applied leaves a second
+// version folder, and which of the two chrome.exe runs cannot be told from
+// the folders alone, so both are named rather than one guessed.
+// The PDF's own producer string is no help: Chrome reports 158.0.0.0.
+function chromeBuild(chromePath) {
+  const chrome = chromePath || findChrome();
+  if (!chrome) return null;
+  try {
+    const app = /^(.*?([^/]+)\.app)\/Contents\/MacOS\/[^/]+$/.exec(chrome);
+    if (app) {
+      const plist = fs.readFileSync(path.join(app[1], "Contents", "Info.plist"), "utf-8");
+      const version = /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(plist);
+      if (version) return `${app[2]} ${version[1].trim()}`;
+    }
+    if (/\.exe$/i.test(chrome)) {
+      const dir = path.dirname(chrome);
+      const versions = fs.readdirSync(dir).filter((n) => /^\d+\.\d+\.\d+\.\d+$/.test(n));
+      versions.sort((a, b) => {
+        const x = a.split(".").map(Number);
+        const y = b.split(".").map(Number);
+        for (let i = 0; i < 4; i++) if (x[i] !== y[i]) return y[i] - x[i];
+        return 0;
+      });
+      if (!versions.length) return null;
+      const name = `${path.basename(chrome, path.extname(chrome))} ${versions[0]}`;
+      return versions.length === 1 ? name : `${name} or ${versions.slice(1).join(" or ")} (an update is staged)`;
+    }
+    const out = execFileSync(chrome, ["--version"], {
+      encoding: "utf-8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
 // Generic PDF export. Options:
 //   paperWidth  — inches (default 8.27 = A4)
 //   paperHeight — inches (default 11.69 = A4)
@@ -148,4 +190,4 @@ function exportDocPdf(htmlPath, pdfPath) {
   return chromePdf(htmlPath, pdfPath);
 }
 
-module.exports = { findChrome, exportSlidePdf, exportDocPdf, chromePdf };
+module.exports = { findChrome, chromeBuild, exportSlidePdf, exportDocPdf, chromePdf };
