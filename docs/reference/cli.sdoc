@@ -167,6 +167,53 @@ node tools/build-slides.js deck.sdoc --no-optional         # HTML without them
         `--pdf`, `--pptx` and `--check` all require Google Chrome or Chromium. Set the
         `CHROME_PATH` environment variable to override auto-detection.
 
+        # Provenance @provenance
+        {
+            Every build records what it was built from, in what it writes, and prints the
+            same record when it finishes:
+
+            {[.]
+                - the deck's path in its git repository, and the sha256 of the deck
+                - that repository's commit, whether it has uncommitted changes, and which
+                  of the build's inputs (the deck, its stylesheets, its images, and theme
+                  files inside the repository) are not committed
+                - sdoc's version, and its commit and whether that checkout has
+                  uncommitted changes
+                - the theme folder, the sha256 of every file in it, and one digest over
+                  them all
+                - each appended stylesheet (`style-append:`, then `--css`), in the order
+                  they apply, with its sha256; a stylesheet that was not found is
+                  recorded as not found
+                - the Chrome build that exported the deck, or none for an HTML build
+                - the flags that shape the output, such as `--no-notes`
+            }
+
+            An HTML deck carries it in `<meta name="sdoc-provenance">`, a PDF in its document
+            information as `SdocProvenance`, a `.pptx` as the custom document property
+            `SdocProvenance`, and an `--artifact` export in `sdoc-artifact.json` (the
+            published artifact cannot carry it). In the HTML, the PDF and the `.pptx` the
+            record's JSON is stored base64-encoded, so the repository paths in a deck that
+            is sent on are not legible at a glance in its page source or its document
+            properties. That hides nothing from anyone who decodes it. To read it back:
+
+            ```bash
+node tools/provenance.js deck.pdf          # or a .html, a .pptx, an .artifact folder
+node tools/provenance.js deck.pdf --json   # the whole record, every hash in full
+            ```
+
+            Paths are relative to the repository that holds the file: the deck's for the
+            deck and anything beside it, `sdoc:` for the engine's own files such as the
+            built-in theme, and a theme in another repository relative to that one, with
+            its commit. No absolute path is written, so a deck that is sent on does not
+            say where it was built. It does carry its repository path and commit. The
+            record has no build time, so building the same inputs gives the same HTML.
+
+            Untracked files elsewhere in the repository, such as a build's own output,
+            do not count as uncommitted changes. An untracked input does. An input the
+            repository ignores, such as a cached image library, is listed as ignored
+            and does not count either, since no commit could hold it.
+        }
+
         The PowerPoint export has no layout engine of its own: it opens the built deck in
         headless Chrome and asks the browser where every box, rule, image and run of text
         ended up, then turns each into one absolutely positioned shape. A new layout or a

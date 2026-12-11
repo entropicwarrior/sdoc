@@ -30,12 +30,20 @@
 // If -o is omitted, writes to input.html (or input.pdf / input.pptx).
 // --pptx produces a PowerPoint file that Drive imports as a Google Slides deck.
 // If --theme is omitted, uses the built-in default theme.
+//
+// Every build records what it was built with in what it writes, and prints
+// it: the deck repository's commit, the engine's version and commit, the
+// hashes of the theme's files and of each appended stylesheet, and the Chrome
+// build. See src/provenance.js; tools/provenance.js reads it back.
 
 const fs = require("fs");
 const path = require("path");
 const { parseSdoc, extractMeta } = require("../src/sdoc");
 const { renderSlides, inlineDeckImages } = require("../src/slide-renderer");
 const { loadTheme, inlineCssAssets } = require("../src/theme");
+const {
+  collectProvenance, stampHtml, encodeProvenance, formatProvenance
+} = require("../src/provenance");
 
 // Deck-scoped CSS. A theme is shared by every deck built from it, so a deck
 // that wants one slide to behave differently has nowhere to put that rule
@@ -91,6 +99,9 @@ async function main() {
   let optional = null;
   let includeNotes = true;
   let fit = null;
+  // The flags that shape the output, for the provenance record. Paths are not
+  // among them: the record names the theme and stylesheets itself.
+  const flags = [];
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "-o" && i + 1 < args.length) {
@@ -101,14 +112,19 @@ async function main() {
       cssPaths.push(args[++i]);
     } else if (args[i] === "--pdf") {
       pdfMode = true;
+      flags.push("--pdf");
     } else if (args[i] === "--pptx" || args[i] === "--slides") {
       pptxMode = true;
+      flags.push("--pptx");
     } else if (args[i] === "--artifact") {
       artifactMode = true;
+      flags.push("--artifact");
     } else if (args[i] === "--artifact-pinned") {
       pinAll = true;
+      flags.push("--artifact-pinned");
     } else if (args[i] === "--artifact-raise-small-text") {
       raiseSmallText = true;
+      flags.push("--artifact-raise-small-text");
     } else if (args[i] === "--check") {
       checkMode = true;
     } else if (args[i] === "--fit" && i + 1 < args.length) {
@@ -117,14 +133,19 @@ async function main() {
         console.error(`--fit must be contain, cover or stretch (got ${fit})`);
         process.exit(1);
       }
+      flags.push(`--fit ${fit}`);
     } else if (args[i] === "--dark") {
       darkMode = true;
+      flags.push("--dark");
     } else if (args[i] === "--with-optional") {
       optional = true;
+      flags.push("--with-optional");
     } else if (args[i] === "--no-optional") {
       optional = false;
+      flags.push("--no-optional");
     } else if (args[i] === "--no-notes") {
       includeNotes = false;
+      flags.push("--no-notes");
     } else if (args[i] === "--help" || args[i] === "-h") {
       usage();
     } else if (!inputPath) {
@@ -253,6 +274,20 @@ async function main() {
     );
   }
 
+  // What this build was made from, recorded in every output and printed.
+  // Chrome takes part only in an export; an HTML build is rendered by
+  // whoever opens it.
+  const usesChrome = pdfMode || pptxMode || artifactMode;
+  const provenance = collectProvenance({
+    deck: resolvedInput,
+    themeDir: resolvedTheme,
+    stylesheets: cssSources,
+    images: images.files,
+    chrome: usesChrome ? (require("../src/slide-pdf").chromeBuild() || "unknown") : null,
+    flags,
+  });
+  html = stampHtml(html, provenance);
+
   // Every emitted slide carries data-spine, so this counts what the render
   // actually produced. A deck whose slides are all optional exports to nothing
   // — a blank PDF page, a PPTX with no slide parts — and neither Chrome nor
@@ -274,6 +309,7 @@ async function main() {
     fs.mkdirSync(path.dirname(htmlOutput), { recursive: true });
     fs.writeFileSync(htmlOutput, html, "utf-8");
     console.log(`Built: ${htmlOutput}`);
+    console.log(formatProvenance(provenance));
     if (checkMode) await reportOverflow(htmlOutput);
     return;
   }
@@ -313,7 +349,7 @@ async function main() {
           }),
           imageBase
         );
-        fs.writeFileSync(tmpHtml, rebuilt.html, "utf-8");
+        fs.writeFileSync(tmpHtml, stampHtml(rebuilt.html, provenance), "utf-8");
       }
     } catch (err) {
       // A deck that exports with a hard-edged fade is still a deck; one that
@@ -334,6 +370,19 @@ async function main() {
         : resolvedInput.replace(/\.sdoc$/i, "") + ".pdf";
       // The page must match the theme's design box, or Chrome clips the slide.
       await exportSlidePdf(tmpHtml, pdfOutput, themeConfig.page);
+      // Chrome offers no way to add to a PDF's metadata, so the record goes in
+      // afterwards, appended without touching what Chrome wrote. A PDF that
+      // went out without it is the silent case this exists to end, so failing
+      // to add it fails the build, with the PDF left where it is.
+      try {
+        const { addPdfInfo } = require("../src/pdf-info");
+        fs.writeFileSync(pdfOutput, addPdfInfo(fs.readFileSync(pdfOutput), {
+          SdocProvenance: encodeProvenance(provenance),
+        }));
+      } catch (err) {
+        console.error(`PDF: ${pdfOutput} was written, but its provenance could not be added: ${err.message}`);
+        process.exitCode = 1;
+      }
       console.log(`PDF: ${pdfOutput}`);
     }
 
@@ -345,6 +394,7 @@ async function main() {
       const result = await exportSlidePptx(tmpHtml, pptxOutput, {
         title: meta.properties?.title || undefined,
         fonts: themeConfig.fonts,
+        provenance: encodeProvenance(provenance),
       });
       console.log(`PPTX: ${result.path} (${result.slides} slides)`);
       // The geometry is already in hand, so the layout check is free here.
@@ -380,6 +430,7 @@ async function main() {
         tablesAsBoxes: String(meta.properties?.["artifact-tables"] || "").trim() === "boxes",
         listsAsBoxes: String(meta.properties?.["artifact-lists"] || "").trim() === "boxes",
         pinAll,
+        provenance,
       });
 
       // Nothing checks these files once they are published: the page drops
@@ -426,6 +477,7 @@ async function main() {
         console.error(`  warning: asset ${m.name} could not be copied (${m.reason})`);
       }
     }
+    console.log(formatProvenance(provenance));
   } catch (err) {
     console.error(err.message);
     process.exit(1);

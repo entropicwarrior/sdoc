@@ -3164,6 +3164,10 @@ function buildArtifact(harvest, options = {}) {
     designBox: design,
     scale: Math.round(scale * 1000) / 1000,
     source: options.source || null,
+    // What the export was built with (src/provenance.js). The published
+    // artifact cannot carry it, since the viewer drops what it does not read,
+    // so the manifest is where it is kept.
+    provenance: options.provenance || null,
     artifact: (previous && previous.artifact) || { url: null, lastPublishedVersion: null },
     deck: { createdOnFiles: deck.createdOnFiles },
     assets: Object.fromEntries(

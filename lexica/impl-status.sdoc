@@ -219,6 +219,7 @@
 
     # In Progress @in-progress
     {
+        - [ ] Build provenance, unreleased on \`feat/build-provenance\`: every \`build-slides.js\` build records the deck's repository commit and its uncommitted inputs, sdoc's version and commit, the sha256 of each theme file and appended stylesheet, the Chrome build and the output-shaping flags. It goes in the HTML (\`<meta name="sdoc-provenance">\`), the PDF's document information (\`SdocProvenance\`, appended as an incremental update by \`src/pdf-info.js\`), the \`.pptx\` custom properties (base64-encoded in those three, so the paths in a deck that is sent on are not legible at a glance) and the artifact manifest, and is printed; \`tools/provenance.js\` reads it back. The first step of a design for per-deck theme pins; the later sdoc steps it names (theme resolution through \`sdoc.config.json\` as \`theme: name\@version\`, an engine pin check, \`style-append:\` as an ordered list, and failing on a missing stylesheet) are not started
         - [ ] Awaiting feedback on github/markup issue (#2030) and github-linguist issue (#7838)
         - [ ] Growing .sdoc file count on GitHub toward linguist recognition threshold (~200 unique repos)
 

@@ -404,6 +404,8 @@ function buildSlideXml(slide, context) {
 // options.baseDir  — directory relative <img src> values resolve against
 // options.fonts    — { display, body } fallback typefaces
 // options.title    — deck title, for docProps
+// options.provenance — the build's provenance record as JSON (src/provenance.js),
+//                    kept as the custom document property SdocProvenance
 function buildPptx(geometry, options = {}) {
   const width = geometry.box.w;
   const height = geometry.box.h;
@@ -557,6 +559,9 @@ function buildPptx(geometry, options = {}) {
         .join("") +
       `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>` +
       `<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>` +
+      (options.provenance
+        ? `<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/>`
+        : "") +
       `</Types>`,
   });
 
@@ -566,7 +571,9 @@ function buildPptx(geometry, options = {}) {
       { id: "rId1", type: "officeDocument", target: "ppt/presentation.xml" },
       { id: "rId2", type: "metadata/core-properties", target: "docProps/core.xml" },
       { id: "rId3", type: "extended-properties", target: "docProps/app.xml" },
-    ]),
+    ].concat(options.provenance
+      ? [{ id: "rId4", type: "custom-properties", target: "docProps/custom.xml" }]
+      : [])),
   });
 
   files.push({
@@ -587,6 +594,21 @@ function buildPptx(geometry, options = {}) {
       `xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">` +
       `<Application>SDOC Slides</Application><Slides>${slideEntries.length}</Slides></Properties>`,
   });
+
+  // What the deck was built with, among the file's custom document properties.
+  // A deck converted to Google Slides is not expected to keep it; the .pptx
+  // does. The fmtid is the one every custom property uses.
+  if (options.provenance) {
+    files.push({
+      name: "docProps/custom.xml",
+      data:
+        XML_DECL +
+        `<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" ` +
+        `xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">` +
+        `<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="SdocProvenance">` +
+        `<vt:lpwstr>${esc(options.provenance)}</vt:lpwstr></property></Properties>`,
+    });
+  }
 
   return { buffer: zip(files), skippedImages };
 }

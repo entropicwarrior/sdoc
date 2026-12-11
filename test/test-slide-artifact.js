@@ -411,6 +411,15 @@ test("a theme smaller than the canvas is scaled onto it", () => {
   assert(/font-size:48px/.test(html), "32px type scaled to 48px");
 });
 
+test("the manifest keeps the build's provenance, which the published deck cannot", () => {
+  const provenance = { sdocProvenance: 1, deck: { path: "talks/deck.sdoc" }, chrome: "Chrome 1.2.3.4" };
+  const built = buildArtifact(fakeHarvest({ w: 1920, h: 1080 }), { title: "T", now: "2026-01-01T00:00:00Z", provenance });
+  assert(built.manifest.provenance === provenance, "the record, as given");
+  assert(!Object.values(built.files).some((f) => f.includes("sdocProvenance")), "and nothing of it in the files that are published");
+  const none = buildArtifact(fakeHarvest({ w: 1920, h: 1080 }), { title: "T", now: "2026-01-01T00:00:00Z" });
+  assert(none.manifest.provenance === null, "null when there is none");
+});
+
 test("a theme already the size of the canvas is copied across untouched", () => {
   const built = buildArtifact(fakeHarvest({ w: 1920, h: 1080 }), { title: "T", now: "2026-01-01T00:00:00Z" });
   assert(built.manifest.scale === 1, "scale: " + built.manifest.scale);

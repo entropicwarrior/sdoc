@@ -6107,5 +6107,298 @@ console.log("\n--- The deck runtimes, serialised ---");
   });
 }
 
+// ============================================================
+// Build provenance (src/provenance.js, src/pdf-info.js)
+
+{
+  console.log("\n--- Build provenance ---");
+  const os = require("os");
+  const crypto = require("crypto");
+  const { execFileSync } = require("child_process");
+  const { tempDir } = require("./tempdir.js");
+  const { addPdfInfo, readPdfInfo, pdfString, decodePdfString } = require("../src/pdf-info.js");
+  const {
+    collectProvenance, stampHtml, readHtmlProvenance, formatProvenance, encodeProvenance, decodeProvenance, treeDigest,
+  } = require("../src/provenance.js");
+  const { chromeBuild } = require("../src/slide-pdf.js");
+  const { buildPptx } = require("../src/slide-pptx.js");
+  const { readProvenance, readZipEntry } = require("../tools/provenance.js");
+  const cli = path.join(__dirname, "..", "tools", "build-slides.js");
+  const sha = (data) => crypto.createHash("sha256").update(data).digest("hex");
+
+  // A PDF as Chrome writes one: a classic cross-reference table, an
+  // information dictionary, and a trailer naming both.
+  function miniPdf({ info = true, title = "Deck" } = {}) {
+    const objs = [
+      "<</Type /Catalog /Pages 2 0 R>>",
+      "<</Type /Pages /Kids [] /Count 0>>",
+    ];
+    if (info) objs.push(`<</Title ${pdfString(title)}\n/Producer (Skia/PDF m158)>>`);
+    let body = "%PDF-1.4\n%\xd3\xeb\xe9\xe1\n";
+    const offsets = [];
+    objs.forEach((o, i) => { offsets.push(body.length); body += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+    const xrefAt = body.length;
+    body += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` +
+      offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("") +
+      `trailer\n<</Size ${objs.length + 1}\n/Root 1 0 R${info ? "\n/Info 3 0 R" : ""}>>\nstartxref\n${xrefAt}\n%%EOF\n`;
+    return Buffer.from(body, "latin1");
+  }
+
+  test("a PDF's information gains an entry by appending, and keeps what Chrome wrote", () => {
+    const original = miniPdf({ title: "Q3 (draft) \\ review" });
+    const value = JSON.stringify({ path: "decks/a (b).sdoc", note: "back\\slash" });
+    const out = addPdfInfo(original, { SdocProvenance: value });
+    assert(out.subarray(0, original.length).equals(original), "the original bytes are untouched, the update appended");
+    const info = readPdfInfo(out);
+    assert(info.SdocProvenance === value, "the value reads back exactly: " + info.SdocProvenance);
+    assert(info.Title === "Q3 (draft) \\ review", "the title is kept: " + info.Title);
+    assert(info.Producer === "Skia/PDF m158", "and the producer");
+    assert(/\/Prev \d+/.test(out.toString("latin1").slice(original.length)), "the new trailer points back at the old table");
+  });
+
+  test("updating a PDF twice replaces the entry rather than repeating it", () => {
+    const once = addPdfInfo(miniPdf(), { SdocProvenance: "first" });
+    const twice = addPdfInfo(once, { SdocProvenance: "second" });
+    const info = readPdfInfo(twice);
+    assert(info.SdocProvenance === "second", "the newest value wins: " + info.SdocProvenance);
+    const tail = twice.toString("latin1").slice(once.length);
+    assert((tail.match(/SdocProvenance/g) || []).length === 1, "one entry in the newest dictionary");
+    assert(info.Title === "Deck", "the title survives both updates");
+  });
+
+  test("a PDF with no information dictionary gets one, as a new object", () => {
+    const out = addPdfInfo(miniPdf({ info: false }), { SdocProvenance: "x" });
+    assert(readPdfInfo(out).SdocProvenance === "x", "readable");
+    assert(/\/Size 4\b/.test(out.toString("latin1").slice(-200)), "the size grows by the new object");
+  });
+
+  test("text outside ASCII goes into a PDF as UTF-16 and comes back", () => {
+    assert(pdfString("plain (x)") === "(plain \\(x\\))", "ASCII stays a readable literal");
+    const s = pdfString("Irréversible ✓ 𝑥");
+    assert(/^<FEFF[0-9A-F]+>$/.test(s), "anything else is UTF-16BE with a byte-order mark: " + s);
+    assert(decodePdfString(s) === "Irréversible ✓ 𝑥", "and decodes to the same text");
+  });
+
+  test("a PDF this cannot update safely is refused, not altered", () => {
+    const xrefStream = Buffer.from("%PDF-1.5\n1 0 obj\n<</Type /XRef>>\nendobj\nstartxref\n9\n%%EOF\n", "latin1");
+    let message = "";
+    try { addPdfInfo(xrefStream, { A: "b" }); } catch (e) { message = e.message; }
+    assert(/cross-reference stream/.test(message), "a cross-reference stream is named: " + message);
+    const encrypted = Buffer.from(miniPdf().toString("latin1").replace("/Root 1 0 R", "/Root 1 0 R\n/Encrypt 9 0 R"), "latin1");
+    message = "";
+    try { addPdfInfo(encrypted, { A: "b" }); } catch (e) { message = e.message; }
+    assert(/encrypted/.test(message), "an encrypted PDF is refused: " + message);
+  });
+
+  test("the HTML carries the record in a meta element, replaced rather than repeated", () => {
+    const html = "<!DOCTYPE html>\n<html><head><title>T</title>\n</head><body></body></html>";
+    const record = { sdocProvenance: 1, deck: { path: "décks/\"q\" <a>.sdoc" } };
+    const once = stampHtml(html, record);
+    assert(readHtmlProvenance(once).deck.path === record.deck.path, "the record reads back, quotes and accents included");
+    const tag = once.match(/<meta name="sdoc-provenance"[^>]*>/)[0];
+    assert(/^<meta name="sdoc-provenance" content="[A-Za-z0-9+\/=]+">$/.test(tag), "the attribute is base64: " + tag);
+    assert(!tag.includes("sdoc\"") && !tag.includes("path"), "so the paths are not legible in the page source");
+    assert(Buffer.from(tag.match(/content="([^"]*)"/)[1], "base64").toString("utf-8") === JSON.stringify(record),
+      "and one base64 decode gives the record's JSON");
+    const twice = stampHtml(once, { sdocProvenance: 1, deck: { path: "b.sdoc" } });
+    assert((twice.match(/sdoc-provenance/g) || []).length === 1, "one meta element after a second stamp");
+    assert(readHtmlProvenance(twice).deck.path === "b.sdoc", "holding the second record");
+    assert(twice.indexOf("sdoc-provenance") < twice.indexOf("</head>"), "in the head");
+  });
+
+  test("a PowerPoint file carries the record as a custom document property", () => {
+    const geometry = { box: { w: 1920, h: 1080 }, slides: [] };
+    const json = encodeProvenance({ sdocProvenance: 1, deck: { path: "a & <b>.sdoc" } });
+    const { buffer } = buildPptx(geometry, { title: "T", provenance: json });
+    const custom = readZipEntry(buffer, "docProps/custom.xml");
+    assert(custom && custom.includes('name="SdocProvenance"'), "the custom properties part is there");
+    assert(/custom-properties\+xml/.test(readZipEntry(buffer, "[Content_Types].xml")), "with its content type");
+    assert(/relationships\/custom-properties" Target="docProps\/custom.xml"/.test(readZipEntry(buffer, "_rels/.rels")), "and its relationship");
+    const plain = buildPptx(geometry, { title: "T" }).buffer;
+    assert(readZipEntry(plain, "docProps/custom.xml") === null, "no part when there is no record");
+    assert(!/custom/.test(readZipEntry(plain, "[Content_Types].xml")), "and no content type for one");
+  });
+
+  test("the browser's build is read from where each platform keeps it", () => {
+    const dir = tempDir("sdoc-chrome-");
+    const mac = path.join(dir, "Google Chrome.app", "Contents");
+    fs.mkdirSync(path.join(mac, "MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(mac, "MacOS", "Google Chrome"), "");
+    fs.writeFileSync(path.join(mac, "Info.plist"),
+      "<plist><dict><key>CFBundleName</key><string>Chrome</string>\n" +
+      "<key>CFBundleShortVersionString</key>\n\t<string>158.0.8127.108</string></dict></plist>");
+    assert(chromeBuild(path.join(mac, "MacOS", "Google Chrome")) === "Google Chrome 158.0.8127.108",
+      "macOS: the bundle's version, under the bundle's name");
+    const win = path.join(dir, "Application");
+    for (const v of ["99.0.1.2", "158.0.8127.108", "158.0.812.999"]) fs.mkdirSync(path.join(win, v), { recursive: true });
+    fs.writeFileSync(path.join(win, "chrome.exe"), "");
+    assert(chromeBuild(path.join(win, "chrome.exe")) === "chrome 158.0.8127.108", "Windows: the newest version folder");
+    if (process.platform !== "win32") {
+      const script = path.join(dir, "chromium");
+      fs.writeFileSync(script, "#!/bin/sh\necho 'Chromium 158.0.8127.108 built on Debian'\n", { mode: 0o755 });
+      assert(chromeBuild(script) === "Chromium 158.0.8127.108 built on Debian", "elsewhere: what --version prints");
+    }
+  });
+
+  // Repositories made for the test: a deck repository and a separate theme
+  // repository, as when a deck builds with a theme from another checkout.
+  const gitIn = (cwd, ...args) => execFileSync("git", [
+    "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+    "-c", "core.hooksPath=" + os.devNull, ...args,
+  ], { cwd, stdio: ["ignore", "pipe", "ignore"], encoding: "utf-8" }).trim();
+  const PNG = Buffer.from(
+    "89504e470d0a1a0a0000000d4948445200000001000000010806000000" +
+    "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082", "hex");
+
+  function fixture() {
+    const root = fs.realpathSync(tempDir("sdoc-prov-"));
+    const decks = path.join(root, "decks-repo");
+    const themes = path.join(root, "theme-repo");
+    fs.mkdirSync(path.join(decks, "talks"), { recursive: true });
+    fs.mkdirSync(path.join(themes, "brand", "fonts"), { recursive: true });
+    fs.writeFileSync(path.join(decks, "talks", "deck.sdoc"),
+      "# Talk {\n    @meta {\n        type: slides\n\n        style-append: series.css\n    }\n\n" +
+      "    # One {\n        ![a dot](dot.png)\n    }\n}\n");
+    fs.writeFileSync(path.join(decks, "talks", "series.css"), ".kicker { color: red; }\n");
+    fs.writeFileSync(path.join(decks, "README"), "decks\n");
+    fs.writeFileSync(path.join(themes, "brand", "theme.css"), "body { color: #111; }\n");
+    fs.writeFileSync(path.join(themes, "brand", "fonts", "Face.woff2"), "not really a font");
+    gitIn(decks, "init", "-q");
+    gitIn(decks, "add", ".");
+    gitIn(decks, "commit", "-qm", "decks");
+    gitIn(themes, "init", "-q");
+    gitIn(themes, "add", ".");
+    gitIn(themes, "commit", "-qm", "theme");
+    // Neither committed: an image and a stylesheet added on the command line.
+    fs.writeFileSync(path.join(decks, "talks", "dot.png"), PNG);
+    fs.writeFileSync(path.join(decks, "talks", "local.css"), ".x { color: blue; }\n");
+    // Machine state in a theme folder is not part of the theme.
+    fs.writeFileSync(path.join(themes, "brand", ".DS_Store"), "finder");
+    return { root, decks, themes, deck: path.join(decks, "talks", "deck.sdoc"), out: path.join(root, "out") };
+  }
+  const build = (f, ...extra) => {
+    const html = path.join(f.out, "deck.html");
+    const stdout = execFileSync(process.execPath, [cli, f.deck, "-o", html, ...extra], {
+      encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { html: fs.readFileSync(html, "utf-8"), stdout, record: readHtmlProvenance(fs.readFileSync(html, "utf-8")) };
+  };
+
+  test("a build records its deck, repository, engine, theme and stylesheets", () => {
+    const f = fixture();
+    const { record, stdout, html } = build(f, "--theme", path.join(f.themes, "brand"),
+      "--css", path.join(f.decks, "talks", "local.css"), "--no-notes", "--fit", "cover");
+    assert(record && record.sdocProvenance === 1, "the HTML carries a record");
+    assert(record.deck.path === "talks/deck.sdoc", "the deck, relative to its repository: " + record.deck.path);
+    assert(record.deck.sha256 === sha(fs.readFileSync(f.deck)), "with the hash of its text");
+    assert(record.repository.commit === gitIn(f.decks, "rev-parse", "HEAD"), "the deck repository's commit");
+    assert(record.repository.dirty === true, "dirty: two of the inputs are not committed");
+    assert(record.repository.uncommitted.join() === "talks/dot.png,talks/local.css",
+      "naming exactly those two: " + record.repository.uncommitted.join());
+    assert(record.sdoc.version === require("../package.json").version, "the engine's version");
+    assert(record.theme.path === "brand", "the theme, relative to its own repository: " + record.theme.path);
+    assert(record.theme.repository.commit === gitIn(f.themes, "rev-parse", "HEAD"), "with that repository's commit");
+    assert(Object.keys(record.theme.files).join() === "fonts/Face.woff2,theme.css",
+      "every theme file but the dot-file: " + Object.keys(record.theme.files).join());
+    assert(record.theme.files["theme.css"] === sha("body { color: #111; }\n"), "each with its sha256");
+    const lines = Object.keys(record.theme.files).map((k) => `${record.theme.files[k]}  ${k}\n`).join("");
+    assert(record.theme.digest === sha(lines) && treeDigest(record.theme.files) === sha(lines), "one digest, as sha256sum lists them");
+    assert(record.stylesheets.map((s) => `${s.path}|${s.from}`).join() ===
+      "talks/series.css|@meta style-append:,talks/local.css|--css", "the stylesheets in the order they apply");
+    assert(record.stylesheets[0].sha256 === sha(".kicker { color: red; }\n"), "each hashed");
+    assert(record.chrome === null, "no browser takes part in an HTML build");
+    assert(record.flags.join(" ") === "--no-notes --fit cover", "the flags that shape it: " + record.flags.join(" "));
+    // A file that leaves the machine says nothing about where it was built.
+    const json = html.match(/<meta name="sdoc-provenance"[^>]*>/)[0];
+    assert(!json.includes(f.root) && !json.includes(os.homedir()), "no absolute path in the record");
+    assert(/^Provenance \(recorded in the output\):/m.test(stdout), "the build prints it");
+    assert(/not committed: talks\/dot\.png, talks\/local\.css/.test(stdout), "including what is not committed");
+  });
+
+  test("a deck built from a clean commit records it as clean, and an unrelated edit as dirty", () => {
+    const f = fixture();
+    gitIn(f.decks, "add", ".");
+    gitIn(f.decks, "commit", "-qm", "the rest");
+    let r = build(f).record;
+    assert(r.repository.dirty === false && r.repository.uncommitted.length === 0, "clean: " + JSON.stringify(r.repository));
+    assert(r.theme.path === "sdoc:themes/default", "the built-in theme is named inside the engine: " + r.theme.path);
+    fs.appendFileSync(path.join(f.decks, "README"), "edited\n");
+    r = build(f).record;
+    assert(r.repository.dirty === true && r.repository.uncommitted.length === 0,
+      "a tracked change anywhere is dirty, though no input changed: " + JSON.stringify(r.repository));
+    assert(/uncommitted changes elsewhere, none in this build's inputs/.test(formatProvenance(r)), "and is printed as such");
+  });
+
+  test("an input the repository keeps out of git is named, and does not make the build dirty", () => {
+    // An image library cached in a gitignored folder: no commit can hold it,
+    // so counting it as dirty would make every deck that draws on it dirty.
+    const f = fixture();
+    fs.mkdirSync(path.join(f.decks, "talks", "cache"));
+    fs.renameSync(path.join(f.decks, "talks", "dot.png"), path.join(f.decks, "talks", "cache", "dot.png"));
+    fs.writeFileSync(f.deck, fs.readFileSync(f.deck, "utf-8").replace("(dot.png)", "(cache/dot.png)"));
+    fs.writeFileSync(path.join(f.decks, ".gitignore"), "cache/\n");
+    gitIn(f.decks, "add", ".");
+    gitIn(f.decks, "commit", "-qm", "library images are cached, not committed");
+    const { record, stdout } = build(f);
+    assert(record.repository.dirty === false, "clean: " + JSON.stringify(record.repository));
+    assert(record.repository.ignored.join() === "talks/cache/dot.png", "the image is named: " + record.repository.ignored);
+    assert(record.repository.uncommitted.length === 0, "and is not counted as uncommitted");
+    assert(/ignored by git: talks\/cache\/dot\.png/.test(stdout), "the build says so");
+  });
+
+  test("a missing stylesheet is recorded as missing, and the build's own output is no input", () => {
+    const f = fixture();
+    fs.writeFileSync(f.deck, fs.readFileSync(f.deck, "utf-8").replace("series.css", "gone.css"));
+    gitIn(f.decks, "add", ".");
+    gitIn(f.decks, "commit", "-qm", "point at a stylesheet that is not there");
+    f.out = path.join(f.decks, "talks", "build");
+    const first = build(f);
+    const sheet = first.record.stylesheets[0];
+    assert(sheet.path === "talks/gone.css" && sheet.sha256 === null, "recorded, with no hash: " + JSON.stringify(sheet));
+    assert(/talks\/gone\.css {2}NOT FOUND, not applied/.test(first.stdout), "and printed as not applied");
+    // The first build's HTML is now an untracked file beside the deck.
+    const second = build(f);
+    assert(second.record.repository.dirty === false, "an untracked output does not make the next build dirty");
+    assert(second.html === first.html, "and an HTML build is byte-for-byte reproducible");
+  });
+
+  test("a deck outside any repository is recorded by its name alone", () => {
+    const dir = fs.realpathSync(tempDir("sdoc-prov-loose-"));
+    const deck = path.join(dir, "loose.sdoc");
+    fs.writeFileSync(deck, "# Loose {\n    # One {\n        x\n    }\n}\n");
+    // git stops looking at the ceiling, so the case holds even where the
+    // temp folder sits inside a repository.
+    const out = path.join(dir, "loose.html");
+    execFileSync(process.execPath, [cli, deck, "-o", out], {
+      stdio: "ignore", env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(dir) },
+    });
+    const r = readHtmlProvenance(fs.readFileSync(out, "utf-8"));
+    assert(r.deck.path === "loose.sdoc" && r.repository === null, JSON.stringify(r.deck) + " " + JSON.stringify(r.repository));
+    assert(/repository {2}none/.test(formatProvenance(r)), "printed as having none");
+  });
+
+  test("tools/provenance.js reads the record back from each kind of output", () => {
+    const dir = tempDir("sdoc-prov-read-");
+    const record = { sdocProvenance: 1, deck: { path: "d.sdoc", sha256: "a".repeat(64) }, repository: null,
+      sdoc: { version: "0.0.0", commit: null, dirty: null }, theme: { path: "t", files: {}, digest: "b".repeat(64) },
+      stylesheets: [], chrome: "Chrome 1.2.3.4", flags: ["--pdf"] };
+    const json = encodeProvenance(record);
+    const files = {
+      "d.html": stampHtml("<html><head></head><body></body></html>", record),
+      "d.pdf": addPdfInfo(miniPdf(), { SdocProvenance: json }),
+      "d.pptx": buildPptx({ box: { w: 1920, h: 1080 }, slides: [] }, { provenance: json }).buffer,
+    };
+    fs.mkdirSync(path.join(dir, "d.artifact"));
+    files[path.join("d.artifact", "sdoc-artifact.json")] = JSON.stringify({ provenance: record });
+    for (const [name, data] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), data);
+    for (const name of ["d.html", "d.pdf", "d.pptx", "d.artifact"]) {
+      const got = readProvenance(path.join(dir, name));
+      assert(got && got.chrome === "Chrome 1.2.3.4" && got.deck.path === "d.sdoc", name + ": " + JSON.stringify(got));
+    }
+    fs.writeFileSync(path.join(dir, "bare.pdf"), miniPdf());
+    assert(readProvenance(path.join(dir, "bare.pdf")) === null, "a PDF without one reads as none");
+  });
+}
+
 console.log("\n--- Results: " + pass + " passed, " + fail + " failed ---");
 if (fail > 0) process.exit(1);
