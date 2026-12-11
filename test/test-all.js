@@ -6230,9 +6230,14 @@ console.log("\n--- The deck runtimes, serialised ---");
     assert(chromeBuild(path.join(mac, "MacOS", "Google Chrome")) === "Google Chrome 158.0.8127.108",
       "macOS: the bundle's version, under the bundle's name");
     const win = path.join(dir, "Application");
-    for (const v of ["99.0.1.2", "158.0.8127.108", "158.0.812.999"]) fs.mkdirSync(path.join(win, v), { recursive: true });
+    fs.mkdirSync(path.join(win, "158.0.812.999"), { recursive: true });
     fs.writeFileSync(path.join(win, "chrome.exe"), "");
-    assert(chromeBuild(path.join(win, "chrome.exe")) === "chrome 158.0.8127.108", "Windows: the newest version folder");
+    assert(chromeBuild(path.join(win, "chrome.exe")) === "chrome 158.0.812.999", "Windows: the version folder");
+    // A staged update leaves a second folder, and the folders cannot say
+    // which of the two chrome.exe runs.
+    fs.mkdirSync(path.join(win, "158.0.8127.108"));
+    assert(chromeBuild(path.join(win, "chrome.exe")) === "chrome 158.0.8127.108 or 158.0.812.999 (an update is staged)",
+      "both named, newest first: " + chromeBuild(path.join(win, "chrome.exe")));
     if (process.platform !== "win32") {
       const script = path.join(dir, "chromium");
       fs.writeFileSync(script, "#!/bin/sh\necho 'Chromium 158.0.8127.108 built on Debian'\n", { mode: 0o755 });
@@ -6276,6 +6281,27 @@ console.log("\n--- The deck runtimes, serialised ---");
     fs.writeFileSync(path.join(themes, "brand", ".DS_Store"), "finder");
     return { root, decks, themes, deck: path.join(decks, "talks", "deck.sdoc"), out: path.join(root, "out") };
   }
+  // Every string in a record that could be a path, checked for being one that
+  // says where the build ran.
+  const absolutePaths = (record, ...roots) => {
+    const found = [];
+    const visit = (v, key) => {
+      if (typeof v === "string") {
+        for (const s of [key, v]) {
+          if (typeof s !== "string") continue;
+          if (/^(\/|~|[A-Za-z]:[\\/])/.test(s) || roots.some((r) => s.includes(r))) found.push(s);
+        }
+      } else if (v && typeof v === "object") {
+        for (const [k, w] of Object.entries(v)) visit(w, k);
+      }
+    };
+    visit(record);
+    return found;
+  };
+  const spawnSyncNode = (args, env) => {
+    const r = require("child_process").spawnSync(process.execPath, args, { encoding: "utf-8", env });
+    return { stdout: r.stdout || "", stderr: r.stderr || "", status: r.status };
+  };
   const build = (f, ...extra) => {
     const html = path.join(f.out, "deck.html");
     const stdout = execFileSync(process.execPath, [cli, f.deck, "-o", html, ...extra], {
@@ -6296,8 +6322,10 @@ console.log("\n--- The deck runtimes, serialised ---");
     assert(record.repository.uncommitted.join() === "talks/dot.png,talks/local.css",
       "naming exactly those two: " + record.repository.uncommitted.join());
     assert(record.sdoc.version === require("../package.json").version, "the engine's version");
-    assert(record.theme.path === "brand", "the theme, relative to its own repository: " + record.theme.path);
-    assert(record.theme.repository.commit === gitIn(f.themes, "rev-parse", "HEAD"), "with that repository's commit");
+    assert(record.theme.path === "theme-repo:brand", "the theme, in its own repository: " + record.theme.path);
+    const themeRepo = record.repositories["theme-repo"];
+    assert(themeRepo && themeRepo.commit === gitIn(f.themes, "rev-parse", "HEAD"), "whose commit is recorded");
+    assert(themeRepo.dirty === false, "and which is clean: the dot-file is no input");
     assert(Object.keys(record.theme.files).join() === "fonts/Face.woff2,theme.css",
       "every theme file but the dot-file: " + Object.keys(record.theme.files).join());
     assert(record.theme.files["theme.css"] === sha("body { color: #111; }\n"), "each with its sha256");
@@ -6306,11 +6334,13 @@ console.log("\n--- The deck runtimes, serialised ---");
     assert(record.stylesheets.map((s) => `${s.path}|${s.from}`).join() ===
       "talks/series.css|@meta style-append:,talks/local.css|--css", "the stylesheets in the order they apply");
     assert(record.stylesheets[0].sha256 === sha(".kicker { color: red; }\n"), "each hashed");
+    assert(Object.keys(record.assets.files).join() === "talks/dot.png", "the image is an input: " + Object.keys(record.assets.files));
+    assert(record.assets.files["talks/dot.png"] === sha(PNG), "hashed, so a change to it shows");
     assert(record.chrome === null, "no browser takes part in an HTML build");
-    assert(record.flags.join(" ") === "--no-notes --fit cover", "the flags that shape it: " + record.flags.join(" "));
+    assert(record.flags.join(" ") === "--fit cover --no-notes", "the flags that shape it: " + record.flags.join(" "));
     // A file that leaves the machine says nothing about where it was built.
-    const json = html.match(/<meta name="sdoc-provenance"[^>]*>/)[0];
-    assert(!json.includes(f.root) && !json.includes(os.homedir()), "no absolute path in the record");
+    assert(absolutePaths(record, f.root, os.homedir()).length === 0, "no absolute path: " + absolutePaths(record, f.root, os.homedir()));
+    assert(!html.includes(f.root), "anywhere in the page");
     assert(/^Provenance \(recorded in the output\):/m.test(stdout), "the build prints it");
     assert(/not committed: talks\/dot\.png, talks\/local\.css/.test(stdout), "including what is not committed");
   });
@@ -6374,7 +6404,7 @@ console.log("\n--- The deck runtimes, serialised ---");
     });
     const r = readHtmlProvenance(fs.readFileSync(out, "utf-8"));
     assert(r.deck.path === "loose.sdoc" && r.repository === null, JSON.stringify(r.deck) + " " + JSON.stringify(r.repository));
-    assert(/repository {2}none/.test(formatProvenance(r)), "printed as having none");
+    assert(/repository +none/.test(formatProvenance(r)), "printed as having none");
   });
 
   test("tools/provenance.js reads the record back from each kind of output", () => {
@@ -6398,6 +6428,174 @@ console.log("\n--- The deck runtimes, serialised ---");
     fs.writeFileSync(path.join(dir, "bare.pdf"), miniPdf());
     assert(readProvenance(path.join(dir, "bare.pdf")) === null, "a PDF without one reads as none");
   });
+  // Each of these is a way the record once said "clean", "none" or a wrong
+  // commit when that was not so, found by a review that went looking for them.
+
+  test("an uncommitted file in a theme from another repository makes that repository dirty", () => {
+    const f = fixture();
+    fs.writeFileSync(path.join(f.themes, "brand", "theme.js"), "// new, never committed\n");
+    const r = build(f, "--theme", path.join(f.themes, "brand")).record.repositories["theme-repo"];
+    assert(r.dirty === true, "dirty: " + JSON.stringify(r));
+    assert(r.uncommitted.join() === "theme-repo:brand/theme.js", "naming the file: " + r.uncommitted);
+  });
+
+  test("an uncommitted theme inside the engine's checkout makes the engine dirty", () => {
+    // A copy of the engine as a checkout of its own, since the real one is
+    // not ours to add files to.
+    const root = fs.realpathSync(tempDir("sdoc-prov-engine-"));
+    const engine = path.join(root, "engine");
+    for (const part of ["src", "tools", "themes", "package.json"]) {
+      fs.cpSync(path.join(__dirname, "..", part), path.join(engine, part), { recursive: true });
+    }
+    gitIn(engine, "init", "-q");
+    gitIn(engine, "add", ".");
+    gitIn(engine, "commit", "-qm", "engine");
+    fs.mkdirSync(path.join(engine, "themes", "mine"));
+    fs.writeFileSync(path.join(engine, "themes", "mine", "theme.css"), "body { color: green; }\n");
+    const deck = path.join(root, "deck.sdoc");
+    fs.writeFileSync(deck, "# D {\n    # One {\n        x\n    }\n}\n");
+    const out = path.join(root, "deck.html");
+    execFileSync(process.execPath, [path.join(engine, "tools", "build-slides.js"), deck, "-o", out,
+      "--theme", path.join(engine, "themes", "mine")], { stdio: "ignore", env: { ...process.env, GIT_CEILING_DIRECTORIES: root } });
+    const r = readHtmlProvenance(fs.readFileSync(out, "utf-8"));
+    assert(r.theme.path === "sdoc:themes/mine", r.theme.path);
+    assert(r.sdoc.commit === gitIn(engine, "rev-parse", "HEAD"), "the copy's commit");
+    assert(r.sdoc.dirty === true && r.sdoc.uncommitted.join() === "sdoc:themes/mine/theme.css",
+      "the commit does not hold the theme: " + JSON.stringify(r.sdoc));
+  });
+
+  test("fonts and pictures a stylesheet embeds are inputs, hashed and checked", () => {
+    const f = fixture();
+    fs.mkdirSync(path.join(f.decks, "talks", "fonts"));
+    fs.writeFileSync(path.join(f.decks, "talks", "series.css"),
+      "@font-face { font-family: B; src: url(fonts/brand.woff2); }\n");
+    gitIn(f.decks, "add", "talks/series.css");
+    gitIn(f.decks, "commit", "-qm", "a font the stylesheet refers to");
+    fs.writeFileSync(path.join(f.decks, "talks", "fonts", "brand.woff2"), "font bytes");
+    const r = build(f).record;
+    assert(r.assets.files["talks/fonts/brand.woff2"] === sha("font bytes"), "hashed: " + JSON.stringify(r.assets.files));
+    assert(r.repository.uncommitted.includes("talks/fonts/brand.woff2"), "and not committed: " + r.repository.uncommitted);
+  });
+
+  test("an image named in a different case from the file is held to the file git knows (case-insensitive volumes)", () => {
+    const f = fixture();
+    // Only a volume that ignores case finds Dot.png for dot.png at all. On one
+    // that does not, the image is missing and there is nothing to test.
+    if (!fs.existsSync(path.join(f.decks, "talks", "DOT.png"))) return;
+    fs.writeFileSync(f.deck, fs.readFileSync(f.deck, "utf-8").replace("(dot.png)", "(Dot.png)"));
+    gitIn(f.decks, "add", "talks/deck.sdoc");
+    gitIn(f.decks, "commit", "-qm", "the image in another case");
+    const r = build(f).record;
+    assert(r.repository.uncommitted.includes("talks/dot.png"), "the untracked image is found: " + JSON.stringify(r.repository));
+    assert(r.repository.dirty === true, "so the build is dirty");
+  });
+
+  test("an input inside a submodule is checked against the submodule", () => {
+    const f = fixture();
+    const lib = path.join(f.root, "lib-src");
+    fs.mkdirSync(path.join(lib, "img"), { recursive: true });
+    fs.writeFileSync(path.join(lib, "img", "old.png"), PNG);
+    gitIn(lib, "init", "-q");
+    gitIn(lib, "add", ".");
+    gitIn(lib, "commit", "-qm", "lib");
+    gitIn(f.decks, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib");
+    fs.writeFileSync(f.deck, fs.readFileSync(f.deck, "utf-8").replace("(dot.png)", "(../lib/img/new.png)"));
+    gitIn(f.decks, "add", ".");
+    gitIn(f.decks, "commit", "-qm", "an image from the submodule");
+    fs.writeFileSync(path.join(f.decks, "lib", "img", "new.png"), PNG);
+    const r = build(f).record;
+    const sub = r.repositories.lib;
+    assert(sub && sub.dirty === true && sub.uncommitted.join() === "lib/img/new.png",
+      "the submodule is dirty, naming the image: " + JSON.stringify(r.repositories));
+    assert(sub.commit === gitIn(path.join(f.decks, "lib"), "rev-parse", "HEAD"), "at the submodule's commit");
+    assert("lib/img/new.png" in r.assets.files, "and the image is hashed under the path the deck sees");
+  });
+
+  test("when git cannot answer, the record says unknown rather than no repository", () => {
+    const f = fixture();
+    const html = path.join(f.out, "deck.html");
+    const run = spawnSyncNode([cli, f.deck, "-o", html], { ...process.env, PATH: "" });
+    const r = readHtmlProvenance(fs.readFileSync(html, "utf-8"));
+    assert(r.repository && r.repository.unknown === "git not found", "the deck's repository: " + JSON.stringify(r.repository));
+    assert(r.sdoc.unknown === "git not found", "the engine's checkout: " + JSON.stringify(r.sdoc));
+    assert(/repository +unknown \(git not found\)/.test(run.stdout), "printed as unknown: " + run.stdout);
+    assert(/git could not say/.test(run.stderr), "with a warning");
+  });
+
+  test("a git location inherited from a hook does not change what is recorded", () => {
+    const f = fixture();
+    const html = path.join(f.out, "deck.html");
+    spawnSyncNode([cli, f.deck, "-o", html], { ...process.env, GIT_DIR: path.join(f.decks, ".git"), GIT_WORK_TREE: f.decks });
+    const r = readHtmlProvenance(fs.readFileSync(html, "utf-8"));
+    const engineHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: path.join(__dirname, ".."), encoding: "utf-8" }).trim();
+    assert(r.sdoc.commit === engineHead, `the engine's own commit ${engineHead}, not the deck's: ${r.sdoc.commit}`);
+  });
+
+  test("no path in the record is absolute: a theme outside any repository, a missing stylesheet reached through a link", () => {
+    const f = fixture();
+    const loose = path.join(f.root, "loose-theme");
+    fs.mkdirSync(loose);
+    fs.writeFileSync(path.join(loose, "theme.css"), "body {}\n");
+    fs.symlinkSync(f.decks, path.join(f.root, "decks-link"), "dir");
+    const html = path.join(f.out, "deck.html");
+    spawnSyncNode([cli, f.deck, "-o", html, "--theme", loose,
+      "--css", path.join(f.root, "decks-link", "talks", "gone.css")], { ...process.env, GIT_CEILING_DIRECTORIES: f.root });
+    const r = readHtmlProvenance(fs.readFileSync(html, "utf-8"));
+    assert(r.theme.path === "local:loose-theme", "a folder in no repository, by name: " + r.theme.path);
+    assert(!("found" in r.theme), "and found");
+    assert(r.stylesheets[1].path === "talks/gone.css" && r.stylesheets[1].sha256 === null,
+      "the missing sheet, in the deck's repository: " + JSON.stringify(r.stylesheets[1]));
+    const found = absolutePaths(r, f.root, os.homedir());
+    assert(found.length === 0, "nothing absolute: " + found.join(", "));
+  });
+
+  test("a theme folder that is not there is recorded as not found", () => {
+    const f = fixture();
+    const { record, stdout } = build(f, "--theme", path.join(f.themes, "moved-away"));
+    assert(record.theme.found === false && record.theme.path === "theme-repo:moved-away", JSON.stringify(record.theme));
+    assert(/theme +theme-repo:moved-away {2}NOT FOUND/.test(stdout), "and printed so: " + stdout);
+  });
+
+  test("the same build typed in a different order records the same flags", () => {
+    const f = fixture();
+    const a = build(f, "--no-notes", "--fit", "cover", "--no-optional", "--with-optional").html;
+    const b = build(f, "--with-optional", "--fit", "cover", "--no-notes").html;
+    assert(a === b, "the same page");
+    assert(readHtmlProvenance(a).flags.join(" ") === "--fit cover --with-optional --no-notes", readHtmlProvenance(a).flags.join(" "));
+  });
+
+  test("a PDF title with the word endobj in it does not stop the record going in", () => {
+    const out = addPdfInfo(miniPdf({ title: "How endobj ends an object" }), { SdocProvenance: "x" });
+    const info = readPdfInfo(out);
+    assert(info.SdocProvenance === "x" && info.Title === "How endobj ends an object", JSON.stringify(info));
+  });
+
+  test("a theme's machine files and a link back up its tree are left out", () => {
+    const dir = tempDir("sdoc-prov-tree-");
+    fs.writeFileSync(path.join(dir, "theme.css"), "a");
+    for (const junk of ["Thumbs.db", "desktop.ini", "theme.css~", ".DS_Store"]) fs.writeFileSync(path.join(dir, junk), "x");
+    fs.mkdirSync(path.join(dir, "fonts"));
+    fs.writeFileSync(path.join(dir, "fonts", "a.woff2"), "b");
+    fs.symlinkSync(dir, path.join(dir, "fonts", "up"), "dir");
+    const files = require("../src/provenance.js").hashTree(dir);
+    assert(Object.keys(files).join() === "fonts/a.woff2,theme.css", Object.keys(files).join());
+  });
+
+  test("a page with no head is an error, not a page built without its record", () => {
+    let message = "";
+    try { stampHtml("<html><body></body></html>", { sdocProvenance: 1 }); } catch (e) { message = e.message; }
+    assert(/no <head>/.test(message), message);
+  });
+
+  test("tools/provenance.js reads a .pptx whose properties another program laid out", () => {
+    const { zip } = require("../src/zip.js");
+    const dir = tempDir("sdoc-prov-pptx-");
+    const value = encodeProvenance({ sdocProvenance: 1, deck: { path: "d.sdoc" } });
+    const xml = `<?xml version="1.0"?>\n<Properties xmlns="x" xmlns:vt="y">\n  <property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="SdocProvenance">\n    <vt:lpwstr>${value}</vt:lpwstr>\n  </property>\n</Properties>`;
+    fs.writeFileSync(path.join(dir, "d.pptx"), zip([{ name: "docProps/custom.xml", data: xml }]));
+    assert(readProvenance(path.join(dir, "d.pptx")).deck.path === "d.sdoc", "read");
+  });
+
 }
 
 console.log("\n--- Results: " + pass + " passed, " + fail + " failed ---");

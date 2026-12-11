@@ -97,13 +97,13 @@ function dictEntries(text) {
 }
 
 // The last trailer and where its cross-reference table starts.
-function readTrailer(text) {
+function readTrailer(text, doing = "update") {
   const sx = text.lastIndexOf("startxref");
   if (sx < 0) throw new Error("no startxref: not a PDF this can update");
   const xrefAt = parseInt(text.slice(sx + 9).trim(), 10);
   if (!Number.isFinite(xrefAt)) throw new Error("unreadable startxref in the PDF");
   if (!text.startsWith("xref", xrefAt)) {
-    throw new Error("the PDF uses a cross-reference stream, which this does not update");
+    throw new Error(`the PDF uses a cross-reference stream, which this cannot ${doing}`);
   }
   const tr = text.indexOf("trailer", xrefAt);
   if (tr < 0 || tr > sx) throw new Error("no trailer after the PDF's cross-reference table");
@@ -133,10 +133,10 @@ function objectOffset(xrefText, num) {
 
 // The information dictionary's entries in `buffer`: [{ num, gen, entries }],
 // following the trailer, or null when the PDF has none.
-function readInfo(buffer) {
+function readInfo(buffer, doing) {
   // latin1 keeps one character per byte, so string offsets are byte offsets.
   const text = buffer.toString("latin1");
-  const trailer = readTrailer(text);
+  const trailer = readTrailer(text, doing);
   const infoRef = trailer.get("Info");
   if (!infoRef) return { trailer, info: null };
   const [num, gen] = infoRef.split(/\s+/).map((n) => parseInt(n, 10));
@@ -155,8 +155,9 @@ function readInfo(buffer) {
     }
   }
   if (offset === null) throw new Error(`the PDF's information dictionary (object ${num}) is not in its tables`);
-  const end = text.indexOf("endobj", offset);
-  return { trailer, info: { num, gen, entries: dictEntries(text.slice(offset, end)) } };
+  // The dictionary is scanned to its own end: cutting at the next "endobj"
+  // would cut a title that has the word in it.
+  return { trailer, info: { num, gen, entries: dictEntries(text.slice(offset)) } };
 }
 
 // A PDF literal string for `value`. Plain ASCII is written as it is, with the
@@ -222,7 +223,7 @@ function addPdfInfo(buffer, values) {
 
 // The information dictionary as { Key: "text" }, or {} when there is none.
 function readPdfInfo(buffer) {
-  const { info } = readInfo(buffer);
+  const { info } = readInfo(buffer, "read");
   const out = {};
   if (info) for (const [k, v] of info.entries) out[k] = decodePdfString(v);
   return out;

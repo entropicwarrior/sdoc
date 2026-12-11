@@ -93,9 +93,12 @@ src/                Source code
   theme.js            Theme loading, theme.json, CSS asset inlining
   provenance.js       What a deck build was made from: the deck's repository commit
                       and the inputs it does not hold, the engine's version and
-                      commit, the sha256 of every theme file and appended
-                      stylesheet, the Chrome build and the flags. Written into every
-                      output and printed by build-slides.js. Paths are relative to a
+                      commit, the sha256 of every theme file, appended stylesheet
+                      and embedded image or font, the state of any other repository
+                      an input came from, the Chrome build and the flags. Every input
+                      is checked against its own repository; when git cannot answer
+                      the record says unknown. Written into every output and
+                      printed by build-slides.js. Paths are relative to a
                       repository, never absolute, because the outputs are sent on,
                       and the record is stored base64-encoded in the HTML, PDF and
                       .pptx so those paths are not legible at a glance there
@@ -252,7 +255,7 @@ should be evaluated against.
 
 **Testing:**
 - No test framework — tests are plain Node scripts with assert helpers
-- Run the fast suites — no browser, about a second, 868 tests:
+- Run the fast suites — no browser, about a second, 882 tests:
   `npm test`
 - Run the browser-gated ones too (about 45 seconds, needs Chrome; each suite runs its
   browser tests one at a time, since starting them together froze the machine — one
@@ -268,7 +271,7 @@ should be evaluated against.
   makes comes from `tempDir()` (test/tempdir.js), which removes it on exit
 - Before committing anything that touches the parser, the renderer or an
   exporter, run `npm run test:all`. `npm test` alone does not cover slides.
-  (868 fast + 396 browser = 1264 with build provenance, unreleased after v0.10.0)
+  (882 fast + 396 browser = 1278 with build provenance, unreleased after v0.10.0)
 - Python binding: `python3 bindings/python/test/test_binding.py` (needs `node`, and
   `setuptools` for the wheel test — Python 3.12+ no longer bundles it)
 - Tests exit non-zero on failure

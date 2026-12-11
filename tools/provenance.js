@@ -56,7 +56,8 @@ function readProvenance(file) {
   }
   if (ext === ".pptx") {
     const xml = readZipEntry(fs.readFileSync(target), "docProps/custom.xml");
-    const m = xml && /name="SdocProvenance"><vt:lpwstr>([^<]*)<\/vt:lpwstr>/.exec(xml);
+    // Tolerant of how a program that re-saves the file lays the XML out.
+    const m = xml && /name="SdocProvenance"[^>]*>\s*<vt:lpwstr>([^<]*)<\/vt:lpwstr>/.exec(xml);
     if (!m) return null;
     return decodeProvenance(m[1]);
   }

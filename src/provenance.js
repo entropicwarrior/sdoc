@@ -4,29 +4,43 @@
 // that two builds which differ can be traced to the input that moved, and a
 // file found later says how to rebuild it. The record holds:
 //
-//   deck        the deck's path in its repository, and the sha256 of its text
-//   repository  that repository's commit, and whether the build's inputs
-//               differ from it: `dirty` when any tracked file has uncommitted
-//               changes or an input is not committed; `uncommitted` naming
-//               the inputs that are modified or untracked, and `ignored` those
-//               the repository keeps out of git on purpose, which no commit
-//               could hold and which do not make it dirty. Each is null when
-//               git could not say
-//   sdoc        the engine: its version, its commit and whether that checkout
-//               has uncommitted changes to tracked files
-//   theme       the theme folder and the sha256 of every file in it, with one
-//               digest over them all so two builds compare at a glance
-//   stylesheets each appended stylesheet, where it came from, and its sha256
-//   chrome      the browser the export ran in, or null for an HTML build,
-//               which no browser takes part in
-//   flags       the command-line flags that shape the output
+//   deck          the deck's path, and the sha256 of its text
+//   repository    the deck's git repository, as a state (below), or null when
+//                 the deck is in none
+//   sdoc          the engine: its version, and the state of its checkout
+//   theme         the theme folder, the sha256 of every file in it, and one
+//                 digest over them all so two builds compare at a glance
+//   stylesheets   each appended stylesheet, where it came from, and its sha256
+//   assets        every other file the build embedded (the deck's images, and
+//                 fonts and pictures an appended stylesheet refers to), each
+//                 with its sha256, and one digest over them all
+//   repositories  the state of any other repository an input came from: a
+//                 theme in a separate checkout, an image in a submodule
+//   chrome        the browser the export ran in, or null for an HTML build,
+//                 which no browser takes part in
+//   flags         the flags that shaped the output, in a fixed order
 //
-// Paths are written relative to the deck's repository (or, outside one, to
-// the deck's folder), as `sdoc:<path>` inside the engine's own checkout, and
-// relative to its own repository, with that repository's commit, for a file in
-// a different one. Only a file in no repository at all is written in full,
-// with the home folder as `~`. An output that leaves the machine therefore
-// carries repository paths and commits, never where the repositories sit.
+// A state is { commit, dirty, uncommitted, ignored }. `dirty` is true when a
+// tracked file in that repository has uncommitted changes or one of this
+// build's inputs in it is not committed. `uncommitted` names the inputs that
+// are modified or untracked; `ignored` those the repository keeps out of git
+// on purpose, such as a cache of a shared image library, which no commit could
+// hold and which do not make it dirty (their hashes are in the record, so a
+// change to one still shows). A state is { unknown: reason } when git could
+// not say, which is not the same as there being no repository.
+//
+// Every input is checked against the repository it is in, whichever that is,
+// so a file in another checkout, the engine's or a submodule is held to the
+// same test as one beside the deck.
+//
+// Paths are never absolute. A file in the deck's repository is written
+// relative to it; one in the engine's checkout, such as the built-in theme, as
+// `sdoc:<path>`; one in a repository nested in the deck's, such as a
+// submodule, relative to the deck's; one in another repository as
+// `<folder>:<path>`, where <folder> is that repository's folder name and keys
+// its state under `repositories`; and one in no repository as `local:<name>`.
+// A deck outside any repository has the files beside it written relative to
+// it. An output that leaves the machine says nothing about where it was built.
 //
 // There is no build time in it: the HTML build stays byte-for-byte
 // reproducible, and a PDF already carries Chrome's own creation date.
@@ -39,10 +53,9 @@
 // reads it back from any of them.
 
 const fs = require("fs");
-const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
-const { execFileSync } = require("child_process");
+const { spawnSync } = require("child_process");
 
 const PROVENANCE_VERSION = 1;
 const META_NAME = "sdoc-provenance";
@@ -56,10 +69,27 @@ function toPosix(p) {
   return p.split(path.sep).join("/");
 }
 
-// A path without symlinks, so that /tmp and /private/tmp, or a home folder
-// reached through a link, compare equal to what git reports.
-function real(p) {
-  try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+// A path as the filesystem stores it: symlinks resolved, so /tmp and
+// /private/tmp compare equal, and in the case it has on disk, so a deck that
+// writes images/Dot.png for images/dot.png on a case-insensitive volume is
+// held to the file git knows. fs.realpathSync keeps the case as typed; the
+// native one does not.
+function realNative(p) {
+  try { return fs.realpathSync.native(p); } catch {}
+  try { return fs.realpathSync(p); } catch {}
+  return path.resolve(p);
+}
+
+// The same for a path that does not exist, such as a stylesheet that was not
+// found: its nearest existing folder resolved, the rest kept as written.
+function realOfMissing(p) {
+  let dir = path.resolve(p);
+  const rest = [];
+  while (!fs.existsSync(dir) && path.dirname(dir) !== dir) {
+    rest.unshift(path.basename(dir));
+    dir = path.dirname(dir);
+  }
+  return path.join(realNative(dir), ...rest);
 }
 
 function isInside(file, dir) {
@@ -67,38 +97,71 @@ function isInside(file, dir) {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-// git, quietly. Null when git is missing, the folder is not in a repository,
-// or the command fails: provenance reports what it can find and never stops a
-// build. Literal pathspecs, so a file named with * or [ is that file; and no
-// optional locks, so a build never takes the index lock from under an editor
-// or another agent working in the same checkout.
-function git(cwd, args) {
-  try {
-    return execFileSync("git", args, {
-      cwd,
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, GIT_LITERAL_PATHSPECS: "1", GIT_OPTIONAL_LOCKS: "0" },
-      maxBuffer: 64 * 1024 * 1024,
-    });
-  } catch {
-    return null;
-  }
+// git must answer about the folder it is asked about. A hook or a wrapper
+// that runs the build exports GIT_DIR and its relatives, which would make
+// every question here an answer about that repository instead.
+const GIT_LOCATION_VARS = [
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+];
+
+function gitEnv() {
+  const env = { ...process.env };
+  for (const name of GIT_LOCATION_VARS) delete env[name];
+  // Literal pathspecs, so a file named with * or [ is that file; and no
+  // optional locks, so a build never takes the index lock from under an
+  // editor or another agent working in the same checkout.
+  env.GIT_LITERAL_PATHSPECS = "1";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  return env;
 }
 
-// The repository a folder is in: its root and the commit checked out there.
-// Cached by folder, since a theme's fonts and a deck's images share folders.
-function makeRepoFinder() {
+// git's answer, or why there is none. "Not a repository" is an answer; git
+// missing, or refusing a repository it does not trust, is not.
+function runGit(cwd, args) {
+  const r = spawnSync("git", args, {
+    cwd, encoding: "utf-8", env: gitEnv(), stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
+  });
+  if (r.error) {
+    return { ok: false, reason: r.error.code === "ENOENT" ? "git not found" : "git could not be run", detail: r.error.message };
+  }
+  if (r.status !== 0) {
+    const stderr = r.stderr || "";
+    return {
+      ok: false,
+      notRepository: /not a git repository/i.test(stderr),
+      reason: "git failed",
+      detail: stderr.trim().split(/\r?\n/)[0] || `exit status ${r.status}`,
+    };
+  }
+  return { ok: true, out: r.stdout };
+}
+
+// The repository a folder is in: { root, commit }, null when it is in none,
+// or { unknown } when git could not say. Cached by folder, since a theme's
+// fonts and a deck's images share folders.
+function makeRepoFinder(warn) {
   const byDir = new Map();
-  return function repoOf(dir) {
+  const warned = new Set();
+  return function repoOf(start) {
+    let dir = path.resolve(start);
+    while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
     if (byDir.has(dir)) return byDir.get(dir);
-    let found = null;
-    if (fs.existsSync(dir)) {
-      const top = git(dir, ["rev-parse", "--show-toplevel"]);
-      if (top && top.trim()) {
-        const root = real(top.trim());
-        const head = git(root, ["rev-parse", "--verify", "-q", "HEAD"]);
-        found = { root, commit: head && head.trim() ? head.trim() : null };
+    let found;
+    const top = runGit(dir, ["rev-parse", "--show-toplevel"]);
+    if (top.ok && top.out.trim()) {
+      const root = realNative(top.out.trim());
+      const head = runGit(root, ["rev-parse", "--verify", "-q", "HEAD"]);
+      found = { root, commit: head.ok && head.out.trim() ? head.out.trim() : null };
+    } else if (!top.ok && top.notRepository) {
+      found = null;
+    } else {
+      found = { unknown: top.reason || "git failed" };
+      // The detail can name a folder, so it is said here, on this machine,
+      // and kept out of the record.
+      if (!warned.has(top.detail)) {
+        warned.add(top.detail);
+        warn(`provenance: git could not say which repository an input is in (${top.detail}); recorded as unknown`);
       }
     }
     byDir.set(dir, found);
@@ -106,34 +169,31 @@ function makeRepoFinder() {
   };
 }
 
-// Whether tracked files differ from the commit, anywhere in the checkout.
-// Untracked files are not counted here: a build's own output beside its deck
-// would otherwise make every second build dirty. Untracked inputs are found
-// by uncommittedInputs instead.
+// Whether tracked files differ from the commit, anywhere in the checkout; null
+// when git could not say. Untracked files are not counted here: a build's own
+// output beside its deck would otherwise make every second build dirty.
+// Untracked inputs are found by uncommittedInputs instead.
 function trackedChanges(root) {
-  const out = git(root, ["status", "--porcelain", "--untracked-files=no"]);
-  return out === null ? null : out.trim().length > 0;
+  const r = runGit(root, ["status", "--porcelain", "--untracked-files=no"]);
+  return r.ok ? r.out.trim().length > 0 : null;
 }
 
 // Which of `rels` (paths relative to `root`) the commit does not hold, as
-// { uncommitted, ignored }. `uncommitted` is modified, staged or untracked:
-// something a commit would settle. `ignored` is what the repository keeps out
-// of git on purpose, such as a cache of a shared image library; no commit can
-// hold it, so it is named but does not make a build dirty, or every deck
-// drawing on such a library would be. git reports an ignored folder rather
-// than the files in it, so a reported path ending in / covers every input
-// below it. Null when git could not say, which is recorded as not knowing
-// rather than as clean. Asked in batches, so a deck with hundreds of images
-// stays inside the command-line limit Windows sets.
+// { uncommitted, ignored }: modified, staged or untracked, which a commit
+// would settle; or ignored, kept out of git on purpose. git reports an
+// ignored folder rather than the files in it, so a reported path ending in /
+// covers every input below it. Null when git could not say. Asked in
+// batches, so a deck with hundreds of images stays inside the command-line
+// limit Windows sets.
 function uncommittedInputs(root, rels) {
   const reported = [];
   for (let at = 0; at < rels.length; at += 100) {
-    const out = git(root, [
+    const r = runGit(root, [
       "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--",
       ...rels.slice(at, at + 100),
     ]);
-    if (out === null) return null;
-    const tokens = out.split("\0");
+    if (!r.ok) return null;
+    const tokens = r.out.split("\0");
     for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i];
       if (t.length < 4) continue;
@@ -148,24 +208,31 @@ function uncommittedInputs(root, rels) {
     const hit = reported.find((r) => r.path === rel || (r.path.endsWith("/") && rel.startsWith(r.path)));
     if (hit) (hit.ignored ? ignored : uncommitted).push(rel);
   }
-  return { uncommitted: uncommitted.sort(byteOrder), ignored: ignored.sort(byteOrder) };
+  return { uncommitted, ignored };
 }
 
-function homeAbbreviated(abs) {
-  const home = real(os.homedir());
-  return isInside(abs, home) ? toPosix(path.join("~", path.relative(home, abs))) : toPosix(abs);
+// Files a desktop leaves in folders, which are not part of any theme.
+const MACHINE_FILES = new Set(["thumbs.db", "desktop.ini", "ehthumbs.db"]);
+
+function isMachineFile(name) {
+  return name.startsWith(".") || name.endsWith("~") || MACHINE_FILES.has(name.toLowerCase());
 }
 
 // Every file in a theme folder, by path relative to it, with its sha256.
-// Names starting with a dot are skipped: .DS_Store and editor state differ
-// from machine to machine and are not part of a theme.
+// Skips dot-files and what a desktop leaves behind (.DS_Store, Thumbs.db,
+// editor backups), which differ from machine to machine; follows a linked
+// folder once, so a link back up the tree ends rather than loops.
 function hashTree(dir) {
   const files = {};
+  const seen = new Set();
   const walk = (abs, rel) => {
+    const key = realNative(abs);
+    if (seen.has(key)) return;
+    seen.add(key);
     let entries;
     try { entries = fs.readdirSync(abs, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
-      if (e.name.startsWith(".")) continue;
+      if (isMachineFile(e.name)) continue;
       const childAbs = path.join(abs, e.name);
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       let stat;
@@ -175,21 +242,24 @@ function hashTree(dir) {
     }
   };
   walk(dir, "");
-  const sorted = {};
-  for (const rel of Object.keys(files).sort(byteOrder)) sorted[rel] = files[rel];
-  return sorted;
+  return sortedObject(files);
 }
 
-// Byte order rather than locale order, so the digest is the same everywhere
+// Byte order rather than locale order, so a digest is the same everywhere
 // and matches `LC_ALL=C sort`.
 function byteOrder(a, b) {
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return Buffer.compare(x, y);
+  return Buffer.compare(Buffer.from(a), Buffer.from(b));
 }
 
-// One hash over a folder's files, computed as `sha256sum` would print them:
-// "<sha256>  <path>\n" per file, in byte order of path. In a shell:
+function sortedObject(obj) {
+  const out = {};
+  for (const k of Object.keys(obj).sort(byteOrder)) out[k] = obj[k];
+  return out;
+}
+
+// One hash over a set of files, computed as `sha256sum` would print them:
+// "<sha256>  <path>\n" per file, in byte order of path. For a theme folder,
+// in a shell:
 //   find . -type f ! -name '.*' | sed 's|^\./||' | LC_ALL=C sort | xargs sha256sum | sha256sum
 // (for a folder with no dot-folders and no spaces in names).
 function treeDigest(files) {
@@ -197,117 +267,158 @@ function treeDigest(files) {
   return sha256(lines.join(""));
 }
 
-// Collects the record. Everything is passed in as absolute paths:
-//   deck         the .sdoc file
+// Collects the record. Paths may be relative to the working directory.
+//   deck         the .sdoc file; deckText its bytes as the build read them
 //   themeDir     the theme folder
-//   stylesheets  [{ path, from }], in the order they were applied
-//   images       the image files the build embedded, for the uncommitted check
+//   stylesheets  [{ path, from, sha256, assets }], in the order they were
+//                applied: sha256 of the bytes the build read, and the files
+//                its url() references embedded
+//   images       the image files the build embedded
 //   chrome       the browser build string, or null when none took part
-//   flags        the output-shaping flags, as given
+//   flags        the flags that shaped the output
+//   warn         where to say what could not be determined
 function collectProvenance(options) {
-  const repoOf = makeRepoFinder();
-  const deckAbs = real(options.deck);
-  const deckRepo = repoOf(path.dirname(deckAbs));
-  const base = deckRepo ? deckRepo.root : path.dirname(deckAbs);
-  const sdocRoot = real(SDOC_ROOT);
-  const sdocRepo = repoOf(sdocRoot);
-  // Only the engine's own checkout. An engine installed from npm inside a
+  const warn = options.warn || (() => {});
+  const repoOf = makeRepoFinder(warn);
+  const deckAbs = realNative(options.deck);
+  const deckDir = path.dirname(deckAbs);
+  const sdocRoot = realNative(SDOC_ROOT);
+
+  // The engine's own checkout only. An engine installed from npm inside a
   // project's node_modules is in the project's repository, whose commit says
   // nothing about the engine; its version does.
-  const engineRepo = sdocRepo && sdocRepo.root === sdocRoot ? sdocRepo : null;
+  const engineLookup = repoOf(sdocRoot);
+  const engineRepo = engineLookup && engineLookup.root === sdocRoot ? engineLookup : null;
+  const deckLookup = repoOf(deckDir);
+  const deckRepo = deckLookup && deckLookup.root ? deckLookup : null;
 
-  const otherRepos = new Map();
-  const place = (abs) => {
-    const file = real(abs);
-    // The engine's own files, such as the built-in theme, are pinned by the
-    // engine's commit, recorded under `sdoc`.
-    if (isInside(file, sdocRoot)) return { path: "sdoc:" + toPosix(path.relative(sdocRoot, file)) };
-    const repo = repoOf(fs.existsSync(file) && fs.statSync(file).isDirectory() ? file : path.dirname(file));
-    if (repo && deckRepo && repo.root === deckRepo.root) {
-      return { path: toPosix(path.relative(base, file)) || "." };
+  // Every repository an input is in, with the inputs found in it.
+  const repos = new Map();
+  const names = new Set();
+  const entryFor = (lookup) => {
+    if (repos.has(lookup.root)) return repos.get(lookup.root);
+    let entry;
+    if (deckRepo && lookup.root === deckRepo.root) {
+      entry = { role: "deck", prefix: "" };
+    } else if (engineRepo && lookup.root === engineRepo.root) {
+      entry = { role: "engine", prefix: "sdoc:" };
+    } else if (deckRepo && isInside(lookup.root, deckRepo.root)) {
+      // A submodule, or a checkout inside the deck's: its files keep the
+      // paths they have from the deck's repository.
+      const name = toPosix(path.relative(deckRepo.root, lookup.root));
+      names.add(name);
+      entry = { role: "other", name, prefix: name + "/" };
+    } else {
+      const base = path.basename(lookup.root) || "repository";
+      let name = base;
+      for (let n = 2; names.has(name); n++) name = `${base}-${n}`;
+      names.add(name);
+      entry = { role: "other", name, prefix: name + ":" };
     }
-    if (repo) {
-      if (!otherRepos.has(repo.root)) {
-        otherRepos.set(repo.root, { commit: repo.commit, dirty: trackedChanges(repo.root) });
-      }
-      const r = otherRepos.get(repo.root);
-      return { path: toPosix(path.relative(repo.root, file)) || ".", repository: { commit: r.commit, dirty: r.dirty } };
+    entry.root = lookup.root;
+    entry.commit = lookup.commit;
+    entry.inputs = new Map();
+    repos.set(lookup.root, entry);
+    return entry;
+  };
+  if (deckRepo) entryFor(deckRepo);
+  if (engineRepo) entryFor(engineRepo);
+
+  // Where a file is, as the record writes it, and which repository holds it.
+  const place = (abs, { isDir = false, register = true } = {}) => {
+    if (!engineRepo && isInside(abs, sdocRoot)) {
+      // An engine that is not a checkout is pinned by its version.
+      return "sdoc:" + toPosix(path.relative(sdocRoot, abs));
     }
-    if (!deckRepo && isInside(file, base)) return { path: toPosix(path.relative(base, file)) || "." };
-    return { path: homeAbbreviated(file) };
+    const lookup = repoOf(isDir ? abs : path.dirname(abs));
+    if (lookup && lookup.root) {
+      const entry = entryFor(lookup);
+      const rel = toPosix(path.relative(lookup.root, abs));
+      const shown = entry.prefix + rel;
+      if (register && !isDir && fs.existsSync(abs)) entry.inputs.set(rel, shown);
+      return shown;
+    }
+    if (!deckRepo && isInside(abs, deckDir)) return toPosix(path.relative(deckDir, abs)) || ".";
+    return (lookup && lookup.unknown ? "unknown:" : "local:") + path.basename(abs);
   };
 
-  const deckText = fs.readFileSync(deckAbs);
   const record = {
     sdocProvenance: PROVENANCE_VERSION,
-    deck: { path: deckRepo ? toPosix(path.relative(base, deckAbs)) : path.basename(deckAbs), sha256: sha256(deckText) },
-    repository: null,
-    sdoc: {
-      version: readSdocVersion(),
-      commit: engineRepo ? engineRepo.commit : null,
-      dirty: engineRepo ? trackedChanges(engineRepo.root) : null,
+    deck: {
+      path: place(deckAbs),
+      sha256: sha256(options.deckText != null ? options.deckText : fs.readFileSync(deckAbs)),
     },
+    repository: null,
+    sdoc: { version: readSdocVersion(), commit: null, dirty: null },
     theme: null,
     stylesheets: [],
+    assets: null,
+    repositories: {},
     chrome: options.chrome || null,
     flags: options.flags ? options.flags.slice() : [],
   };
 
-  // The theme.
-  const themeAbs = real(options.themeDir);
-  const themeFiles = fs.existsSync(themeAbs) && fs.statSync(themeAbs).isDirectory() ? hashTree(themeAbs) : {};
-  record.theme = { ...place(themeAbs), files: themeFiles, digest: treeDigest(themeFiles) };
+  // The theme, and each of its files as an input of its own: a file in a
+  // theme folder can be uncommitted while the folder is not.
+  const themeAbs = realNative(options.themeDir);
+  const themeIsDir = fs.existsSync(themeAbs) && fs.statSync(themeAbs).isDirectory();
+  const themeFiles = themeIsDir ? hashTree(themeAbs) : {};
+  for (const rel of Object.keys(themeFiles)) place(realNative(path.join(themeAbs, rel)));
+  record.theme = { path: place(themeAbs, { isDir: true }), files: themeFiles, digest: treeDigest(themeFiles) };
+  // A theme folder that is not there was still asked for; the build went on
+  // without its stylesheet, which the record says rather than showing an
+  // empty theme.
+  if (!themeIsDir) record.theme.found = false;
 
   // Appended stylesheets, in the order they apply. A missing one is recorded
   // as missing, with no hash, because the build went ahead without it.
+  const assets = {};
+  const addAsset = (file) => {
+    if (!fs.existsSync(file)) return;
+    const abs = realNative(file);
+    assets[place(abs)] = sha256(fs.readFileSync(abs));
+  };
   for (const sheet of options.stylesheets || []) {
     const abs = path.resolve(sheet.path);
     const exists = fs.existsSync(abs) && fs.statSync(abs).isFile();
+    const real = exists ? realNative(abs) : realOfMissing(abs);
     record.stylesheets.push({
-      ...(exists ? place(abs) : { path: placeMissing(abs, base, deckRepo, sdocRoot) }),
+      path: place(real, { register: exists }),
       from: sheet.from,
-      sha256: exists ? sha256(fs.readFileSync(abs)) : null,
+      sha256: exists ? sheet.sha256 || sha256(fs.readFileSync(real)) : null,
     });
+    for (const asset of sheet.assets || []) addAsset(asset);
   }
+  for (const image of options.images || []) addAsset(image);
+  const assetFiles = sortedObject(assets);
+  record.assets = { files: assetFiles, digest: treeDigest(assetFiles) };
 
-  // The deck's repository, and which of the build's inputs inside it are not
-  // what its commit holds.
-  if (deckRepo) {
-    const inputs = [deckAbs];
-    for (const rel of Object.keys(themeFiles)) inputs.push(path.join(themeAbs, rel));
-    for (const sheet of options.stylesheets || []) inputs.push(path.resolve(sheet.path));
-    for (const img of options.images || []) inputs.push(path.resolve(img));
-    const rels = [];
-    for (const input of inputs) {
-      if (!fs.existsSync(input)) continue;
-      const abs = real(input);
-      if (!isInside(abs, deckRepo.root)) continue;
-      // An input inside a submodule belongs to that repository; git refuses a
-      // pathspec that crosses into one.
-      const repo = repoOf(path.dirname(abs));
-      if (!repo || repo.root !== deckRepo.root) continue;
-      const rel = toPosix(path.relative(deckRepo.root, abs));
-      if (!rels.includes(rel)) rels.push(rel);
-    }
-    const state = uncommittedInputs(deckRepo.root, rels);
-    const changed = trackedChanges(deckRepo.root);
-    record.repository = {
-      commit: deckRepo.commit,
-      dirty: changed === null || state === null ? null : changed || state.uncommitted.length > 0,
-      uncommitted: state ? state.uncommitted : null,
-      ignored: state ? state.ignored : null,
+  // Each repository's state, against the inputs found in it.
+  const stateOf = (entry) => {
+    const rels = [...entry.inputs.keys()];
+    const inputs = uncommittedInputs(entry.root, rels);
+    const changed = trackedChanges(entry.root);
+    const shown = (list) => list.map((rel) => entry.inputs.get(rel)).sort(byteOrder);
+    return {
+      commit: entry.commit,
+      dirty: changed === null || inputs === null ? null : changed || inputs.uncommitted.length > 0,
+      uncommitted: inputs ? shown(inputs.uncommitted) : null,
+      ignored: inputs ? shown(inputs.ignored) : null,
     };
+  };
+  for (const entry of repos.values()) {
+    const state = stateOf(entry);
+    if (entry.role === "deck") record.repository = state;
+    if (entry.role === "engine" || (engineRepo && entry.root === engineRepo.root)) {
+      record.sdoc = { version: record.sdoc.version, ...state };
+    }
+    if (entry.role === "other") record.repositories[entry.name] = state;
   }
+  if (!deckRepo && deckLookup && deckLookup.unknown) record.repository = { unknown: deckLookup.unknown };
+  if (!engineRepo && engineLookup && engineLookup.unknown) record.sdoc.unknown = engineLookup.unknown;
+  record.repositories = sortedObject(record.repositories);
 
   return record;
-}
-
-// Where a stylesheet that does not exist was looked for, written by the same
-// rules as one that does, without asking git about a file it cannot see.
-function placeMissing(abs, base, deckRepo, sdocRoot) {
-  if (isInside(abs, sdocRoot)) return "sdoc:" + toPosix(path.relative(sdocRoot, abs));
-  if (isInside(abs, base)) return toPosix(path.relative(base, abs));
-  return homeAbbreviated(abs);
 }
 
 function readSdocVersion() {
@@ -333,15 +444,18 @@ function decodeProvenance(text) {
   return JSON.parse(Buffer.from(String(text).trim(), "base64").toString("utf-8"));
 }
 
-// The HTML with the record as a <meta> in its head. Replaces one already there,
-// so a page that is stamped twice carries the second record only.
+// The HTML with the record as a <meta> at the top of its head. Replaces one
+// already there, so a page stamped twice carries the second record only. A
+// page with no <head> cannot carry it, which is an error rather than a page
+// quietly built without it.
 function stampHtml(html, record) {
   const tag = `<meta name="${META_NAME}" content="${encodeProvenance(record)}">`;
   const existing = new RegExp(`<meta name="${META_NAME}" content="[^"]*">`);
   if (existing.test(html)) return html.replace(existing, () => tag);
-  const head = html.indexOf("</head>");
-  if (head < 0) return html;
-  return html.slice(0, head) + tag + "\n" + html.slice(head);
+  const head = /<head>\r?\n?/i.exec(html);
+  if (!head) throw new Error("the built page has no <head> to record its provenance in");
+  const at = head.index + head[0].length;
+  return html.slice(0, at) + tag + "\n" + html.slice(at);
 }
 
 // The record a built HTML page carries, or null.
@@ -358,38 +472,53 @@ function listed(paths) {
   return paths.length > 4 ? `${shown} and ${paths.length - 4} more` : shown;
 }
 
+// One repository's state as a line, and the lines naming its inputs.
+function stateLines(state) {
+  if (state.unknown) return [`unknown (${state.unknown})`];
+  let text = state.dirty === null ? "state unknown" : state.dirty ? "uncommitted changes" : "clean";
+  if (state.dirty && state.uncommitted && !state.uncommitted.length) {
+    text += " elsewhere, none in this build's inputs";
+  }
+  const lines = [state.commit ? `${short(state.commit)}, ${text}` : `no commit yet, ${text}`];
+  if (state.uncommitted && state.uncommitted.length) lines.push(`not committed: ${listed(state.uncommitted)}`);
+  if (state.ignored && state.ignored.length) lines.push(`ignored by git: ${listed(state.ignored)}`);
+  return lines;
+}
+
 // The record as the build prints it: one line per input, the hashes cut to
 // twelve characters. The output holds them in full.
-function formatProvenance(record) {
-  const lines = ["Provenance (recorded in the output):"];
-  const row = (label, text) => lines.push(`  ${label.padEnd(11)} ${text}`);
-  const repoNote = (r) => {
-    if (!r) return "";
-    const state = r.dirty === null ? "state unknown" : r.dirty ? "uncommitted changes" : "clean";
-    return ` (repository ${short(r.commit)}, ${state})`;
-  };
+function formatProvenance(record, options = {}) {
+  const lines = [options.header || "Provenance (recorded in the output):"];
+  const row = (label, text) => lines.push(`  ${label.padEnd(12)} ${text}`);
+  const rows = (label, texts) => texts.forEach((t, i) => row(i === 0 ? label : "", t));
+  const count = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
 
   row("deck", `${record.deck.path}  sha256 ${short(record.deck.sha256)}`);
-  if (record.repository) {
-    const r = record.repository;
-    let state = r.dirty === null ? "state unknown" : r.dirty ? "uncommitted changes" : "clean";
-    if (r.dirty && r.uncommitted && !r.uncommitted.length) state += " elsewhere, none in this build's inputs";
-    row("repository", r.commit ? `${short(r.commit)}, ${state}` : `no commit yet, ${state}`);
-    if (r.uncommitted && r.uncommitted.length) row("", `not committed: ${listed(r.uncommitted)}`);
-    if (r.ignored && r.ignored.length) row("", `ignored by git: ${listed(r.ignored)}`);
-  } else {
-    row("repository", "none (the deck is not in a git repository)");
-  }
+  if (record.repository) rows("repository", stateLines(record.repository));
+  else row("repository", "none (the deck is not in a git repository)");
+
   const s = record.sdoc;
-  row("sdoc", `${s.version || "unknown version"}` +
-    (s.commit ? ` at ${short(s.commit)}${s.dirty ? ", uncommitted changes" : s.dirty === false ? ", clean" : ""}` : ", not a git checkout"));
-  const files = Object.keys(record.theme.files).length;
-  row("theme", `${record.theme.path}${repoNote(record.theme.repository)}  ` +
-    `${files} file${files === 1 ? "" : "s"}, digest ${short(record.theme.digest)}`);
+  if (s.unknown) row("sdoc", `${s.version || "unknown version"}, checkout unknown (${s.unknown})`);
+  else if (s.commit === null && s.dirty === null) row("sdoc", `${s.version || "unknown version"}, not a git checkout`);
+  else {
+    const [first, ...rest] = stateLines(s);
+    rows("sdoc", [`${s.version || "unknown version"} at ${first}`, ...rest]);
+  }
+
+  const themeFiles = Object.keys(record.theme.files).length;
+  row("theme", record.theme.found === false
+    ? `${record.theme.path}  NOT FOUND, no theme stylesheet applied`
+    : `${record.theme.path}  ${count(themeFiles, "file")}, digest ${short(record.theme.digest)}`);
   for (const sheet of record.stylesheets) {
     row("stylesheet", sheet.sha256
-      ? `${sheet.path}${repoNote(sheet.repository)}  sha256 ${short(sheet.sha256)}  (${sheet.from})`
+      ? `${sheet.path}  sha256 ${short(sheet.sha256)}  (${sheet.from})`
       : `${sheet.path}  NOT FOUND, not applied  (${sheet.from})`);
+  }
+  const assets = record.assets ? Object.keys(record.assets.files).length : 0;
+  if (assets) row("assets", `${count(assets, "file")} (images, and stylesheets' fonts and pictures), digest ${short(record.assets.digest)}`);
+  for (const [name, state] of Object.entries(record.repositories || {})) {
+    const [first, ...rest] = stateLines(state);
+    rows("repository", [`${name}  ${first}`, ...rest]);
   }
   row("chrome", record.chrome || "not used (an HTML build runs in the reader's browser)");
   if (record.flags.length) row("flags", record.flags.join(" "));

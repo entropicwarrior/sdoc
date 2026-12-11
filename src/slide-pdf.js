@@ -57,6 +57,9 @@ function findChrome() {
 // no browser launch: the bundle's Info.plist on macOS, and on Windows the
 // folder named for the version beside chrome.exe, since `chrome.exe
 // --version` prints nothing there. Elsewhere `--version` prints exactly this.
+// On Windows an update that is staged but not yet applied leaves a second
+// version folder, and which of the two chrome.exe runs cannot be told from
+// the folders alone, so both are named rather than one guessed.
 // The PDF's own producer string is no help: Chrome reports 158.0.0.0.
 function chromeBuild(chromePath) {
   const chrome = chromePath || findChrome();
@@ -77,7 +80,9 @@ function chromeBuild(chromePath) {
         for (let i = 0; i < 4; i++) if (x[i] !== y[i]) return y[i] - x[i];
         return 0;
       });
-      return versions.length ? `${path.basename(chrome, path.extname(chrome))} ${versions[0]}` : null;
+      if (!versions.length) return null;
+      const name = `${path.basename(chrome, path.extname(chrome))} ${versions[0]}`;
+      return versions.length === 1 ? name : `${name} or ${versions.slice(1).join(" or ")} (an update is staged)`;
     }
     const out = execFileSync(chrome, ["--version"], {
       encoding: "utf-8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"],
