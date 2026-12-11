@@ -858,6 +858,34 @@ test("exportPdf produces a file (integration)", async () => {
   }
 });
 
+test("a PDF build carries its provenance, with the browser it was printed by (integration)", async () => {
+  browser.skip();
+  // Chrome writes the PDF and the build then appends the record to its
+  // document information. What matters here is that the two meet on a real
+  // Chrome PDF, whose syntax the fast suite's hand-made one only imitates.
+  const { execFile } = require("child_process");
+  const { readPdfInfo } = require("../src/pdf-info");
+  const { chromeBuild } = require("../src/slide-pdf");
+  const dir = tempDir("sdoc-prov-pdf-");
+  const deck = path.join(dir, "deck.sdoc");
+  fs.writeFileSync(deck, "# Deck {\n    # One {\n        Hello.\n    }\n}\n");
+  const pdf = path.join(dir, "deck.pdf");
+  const cli = path.join(__dirname, "..", "tools", "build-slides.js");
+  const stdout = await new Promise((resolve, reject) => {
+    execFile(process.execPath, [cli, deck, "--pdf", "-o", pdf], (err, out, errOut) =>
+      err ? reject(new Error(errOut || err.message)) : resolve(out));
+  });
+  const info = readPdfInfo(fs.readFileSync(pdf));
+  assert(info.SdocProvenance, "the PDF's information has the record; it has " + Object.keys(info).join(", "));
+  assert(!info.SdocProvenance.includes("deck.sdoc"), "the entry is not legible as it stands");
+  const record = JSON.parse(Buffer.from(info.SdocProvenance, "base64").toString("utf-8"));
+  assert(record.deck.path === "deck.sdoc" && record.flags.join() === "--pdf", JSON.stringify(record.deck) + " " + record.flags);
+  assert(record.chrome && record.chrome === chromeBuild(), `the browser's full build: ${record.chrome}`);
+  assert(/^\S.* \d+\.\d+\.\d+\.\d+/.test(record.chrome), "a full four-part version, not the 158.0.0.0 Chrome reports: " + record.chrome);
+  assert(/HeadlessChrome/.test(info.Creator || ""), "what Chrome wrote is still there: " + info.Creator);
+  assert(stdout.includes("Provenance (recorded in the output):") && stdout.includes(record.chrome), "and the build printed it");
+});
+
 test("a PDF export makes its folder, and fails when nothing was written (integration)", async () => {
   // Chrome neither creates the folder nor reports that it could not write the
   // file: it exits 0, so a missing folder used to print "PDF: <path>", exit 0

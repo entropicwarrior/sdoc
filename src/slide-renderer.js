@@ -75,6 +75,8 @@ const INLINE_IMAGE_TYPES = {
 // A remote or data: URI is neither inlined nor missing: nothing to resolve.
 function inlineDeckImages(html, baseDir) {
   const inlined = [];
+  // The same images as files on disk, for the build's provenance.
+  const files = [];
   const missing = [];
 
   const out = html.replace(/(<img\b[^>]*?\bsrc=")([^"]*)(")/gi, (match, pre, src, post) => {
@@ -117,10 +119,11 @@ function inlineDeckImages(html, baseDir) {
     }
 
     inlined.push(decoded);
+    files.push(filePath);
     return `${pre}data:${mime};base64,${data.toString("base64")}${post}`;
   });
 
-  return { html: out, inlined, missing };
+  return { html: out, inlined, files, missing };
 }
 
 // ---------------------------------------------------------------------------

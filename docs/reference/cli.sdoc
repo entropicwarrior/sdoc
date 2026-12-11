@@ -167,6 +167,70 @@ node tools/build-slides.js deck.sdoc --no-optional         # HTML without them
         `--pdf`, `--pptx` and `--check` all require Google Chrome or Chromium. Set the
         `CHROME_PATH` environment variable to override auto-detection.
 
+        # Provenance @provenance
+        {
+            Every build records what it was built from, in what it writes, and prints the
+            same record when it finishes:
+
+            {[.]
+                - the deck's path, and its sha256
+                - the commit of the deck's git repository, whether it has uncommitted
+                  changes, and which of the build's inputs in it are not committed
+                - sdoc's version, and the same for its checkout
+                - the theme folder, the sha256 of every file in it, and one digest over
+                  them all; a folder that was not found is recorded as not found
+                - each appended stylesheet (`style-append:`, then `--css`), in the order
+                  they apply, with its sha256; a stylesheet that was not found is
+                  recorded as not found
+                - every other file the build embedded (the deck's images, and the fonts
+                  and pictures an appended stylesheet refers to), each with its sha256
+                - the commit and state of any other repository an input came from, such
+                  as a theme in a separate checkout or an image in a submodule
+                - the Chrome build that exported the deck, or none for an HTML build
+                - the flags that shaped the output, such as `--no-notes`
+            }
+
+            An HTML deck carries it in `<meta name="sdoc-provenance">`, a PDF in its document
+            information as `SdocProvenance`, a `.pptx` as the custom document property
+            `SdocProvenance`, and an `--artifact` export in `sdoc-artifact.json` (the
+            published artifact cannot carry it). In the HTML, the PDF and the `.pptx` the
+            record's JSON is stored base64-encoded, so the repository paths in a deck that
+            is sent on are not legible at a glance in its page source or its document
+            properties. That hides nothing from anyone who decodes it. To read it back:
+
+            ```bash
+node tools/provenance.js deck.pdf          # or a .html, a .pptx, an .artifact folder
+node tools/provenance.js deck.pdf --json   # the whole record, every hash in full
+            ```
+
+            Paths are never absolute, so a deck that is sent on does not say where it
+            was built:
+
+            {[.]
+                - a file in the deck's repository is written relative to it, and so is a
+                  file in a submodule of it
+                - a file in sdoc's own checkout, such as the built-in theme, as
+                  `sdoc:<path>`
+                - a file in another repository as `<folder>:<path>`, where `<folder>` is
+                  that repository's folder name, under which its commit and state are
+                  recorded
+                - a file in no repository as `local:<name>`
+            }
+
+            The record has no build time, so building the same inputs gives the same
+            HTML, and the flags are recorded as the settings they came to, so the same
+            build typed in another order records the same thing.
+
+            Every input is checked against the repository it is in. Untracked files that
+            are not inputs, such as a build's own output, do not count as uncommitted
+            changes; an untracked input does. An input the repository ignores, such as
+            a cached image library, is listed as ignored and does not count either,
+            since no commit could hold it; its hash is in the record, so a change to it
+            still shows. When git cannot answer (it is missing, or refuses a repository
+            it does not trust) the record says unknown, never that there is no
+            repository.
+        }
+
         The PowerPoint export has no layout engine of its own: it opens the built deck in
         headless Chrome and asks the browser where every box, rule, image and run of text
         ended up, then turns each into one absolutely positioned shape. A new layout or a
