@@ -5196,9 +5196,24 @@ console.log("\n--- Preview scroll sync ---");
     assert(lineAtOffset(E, 70) === 4.5, "halfway down three lines is line 4.5: " + lineAtOffset(E, 70));
   });
 
-  test("a gap spreads the lines between its two blocks", () => {
-    assert(lineAtOffset(E, 30) === 2.5, "halfway between line 1's block and line 3's: " + lineAtOffset(E, 30));
-    assert(lineAtOffset(E, 110) === 7, "halfway between line 5's end and line 8: " + lineAtOffset(E, 110));
+  test("a margin between two blocks belongs to the one below it", () => {
+    // Lines 6 and 7 render as nothing — a comment, a brace — and take up no
+    // room: with the top of the preview anywhere in the margin above line
+    // 8's block, that block is the first thing in it.
+    assert(lineAtOffset(E, 30) === 3, "between line 1's block and line 3's: " + lineAtOffset(E, 30));
+    assert(lineAtOffset(E, 101) === 8 && lineAtOffset(E, 119) === 8, "anywhere between line 5's end and line 8: " + lineAtOffset(E, 101) + " " + lineAtOffset(E, 119));
+    assert(offsetForLine(E, 6) === 120 && offsetForLine(E, 7.5) === 120 && offsetForLine(E, 2) === 40,
+      "and a line that renders as nothing is shown as the block after it: " + offsetForLine(E, 6) + " " + offsetForLine(E, 2));
+  });
+
+  test("a tall space between two blocks spreads the lines between them over it", () => {
+    // Something unmarked, a picture or a diagram, 400 pixels of it, written
+    // on lines 2 to 9.
+    const T = [{ line: 1, end: 1, top: 0, bottom: 20 }, { line: 10, end: 10, top: 420, bottom: 440 }];
+    assert(lineAtOffset(T, 220) === 6, "halfway down it is halfway through its lines: " + lineAtOffset(T, 220));
+    assert(offsetForLine(T, 6) === 220, "and back: " + offsetForLine(T, 6));
+    const M = [{ line: 1, end: 1, top: 0, bottom: 20 }, { line: 10, end: 10, top: 116, bottom: 136 }];
+    assert(lineAtOffset(M, 60) === 10 && offsetForLine(M, 5) === 116, "96 pixels is still a margin");
   });
 
   test("above the first block and below the last stay in the document", () => {
@@ -5210,11 +5225,16 @@ console.log("\n--- Preview scroll sync ---");
   test("a line and its offset are each other's inverse", () => {
     // What makes the two directions agree: the editor sends a line, the
     // preview scrolls there, and reading the top back gives the same line.
-    for (let y = 0; y <= 140; y += 2.5) {
+    // Inside a block exactly; in a margin, at the block below, and that
+    // answer is stable: asked again it does not move.
+    const inBlock = (y) => E.some((e) => y >= e.top && y < e.bottom);
+    for (let y = 0; y < 140; y += 2.5) {
       const back = offsetForLine(E, lineAtOffset(E, y));
-      assert(Math.abs(back - y) < 1e-9, "offset " + y + " came back as " + back);
+      if (inBlock(y)) assert(Math.abs(back - y) < 1e-9, "offset " + y + " came back as " + back);
+      else assert(back >= y && inBlock(back), "offset " + y + " in a margin came back as " + back);
+      assert(offsetForLine(E, lineAtOffset(E, back)) === back, "and " + back + " stays put");
     }
-    assert(offsetForLine(E, 4.5) === 70 && offsetForLine(E, 2.5) === 30, "the spot values");
+    assert(offsetForLine(E, 4.5) === 70, "the spot value");
   });
 
   test("the sync script still compiles once out of its template literal", () => {
@@ -5230,10 +5250,54 @@ console.log("\n--- Preview scroll sync ---");
     assert(ext.includes('require("./preview-sync")'), "the extension loads the sync");
     assert(ext.includes("window.sdocPreviewSync(vscodeApi,"), "and its preview script calls it");
     assert(ext.includes('case "revealLine":') && ext.includes("onDidChangeTextEditorVisibleRanges"), "both directions are wired");
+    assert(ext.includes('case "setFold":') && ext.includes("foldChanges("), "and so is folding, both ways");
     const props = require("../package.json").contributes.configuration.properties;
-    for (const key of ["sdoc.preview.scrollEditorWithPreview", "sdoc.preview.scrollPreviewWithEditor"]) {
+    for (const key of ["sdoc.preview.scrollEditorWithPreview", "sdoc.preview.scrollPreviewWithEditor", "sdoc.preview.syncFolding"]) {
       assert(props[key] && props[key].default === true, key + " is declared and on by default");
     }
+  });
+
+  const { revealAhead, revealOutcome } = require("../src/preview-sync.js");
+  test("the preview's line is made first in the editor by revealing one further on", () => {
+    assert(revealAhead(349, null, 5, 2000) === 354, "five rows kept for pinned headings, nothing learned yet: five lines on");
+    assert(revealAhead(349, null, 0, 2000) === 349, "sticky scroll off: the line itself");
+    assert(revealAhead(349, 2, 5, 2000) === 351, "where the last reveal found five rows were two lines: two lines on");
+    assert(revealAhead(349, 9, 5, 2000) === 354 && revealAhead(349, -1, 5, 2000) === 349, "never more lines than rows, never back");
+    assert(revealAhead(1998, null, 5, 2000) === 1999, "and never past the end of the file");
+  });
+
+  test("where a reveal landed says how many lines the rows were, and how far off it is", () => {
+    // Line 354 revealed, wanting 349 first.
+    assert(JSON.stringify(revealOutcome(349, 354, 349, 5, 2000)) === '{"ahead":5,"off":0}', "a line a row: landed where wanted");
+    assert(JSON.stringify(revealOutcome(349, 354, 352, 5, 2000)) === '{"ahead":2,"off":3}',
+      "wrapped lines above: five rows were two lines, and the window is three lines late");
+    // Corrected with what was learned: 351 revealed, and the window starts at 349.
+    assert(revealAhead(349, 2, 5, 2000) === 351 && revealOutcome(349, 351, 349, 5, 2000).off === 0, "the next reveal lands");
+    assert(JSON.stringify(revealOutcome(1998, 1999, 1990, 5, 2000)) === '{"ahead":null,"off":0}',
+      "at the end of the file the editor cannot go further: nothing learned, nothing to correct");
+  });
+
+  // An editor's visible ranges, 0-based and inclusive, as VS Code reports
+  // them: a break between two ranges is a fold, and the line before the
+  // break is the one it starts on.
+  const { foldChanges } = require("../src/preview-sync.js");
+  const show = (c) => JSON.stringify([c.folded, c.unfolded, c.known]);
+
+  test("a break in the editor's visible ranges is a fold on the line before it", () => {
+    assert(show(foldChanges([], [[0, 30]])) === "[[],[],[]]", "one range, nothing folded: " + show(foldChanges([], [[0, 30]])));
+    const c = foldChanges([], [[0, 10], [20, 40]]);
+    assert(show(c) === "[[11],[],[11]]", "lines 12-20 hidden: the section on line 11 is folded: " + show(c));
+    assert(show(foldChanges(c.known, [[0, 10], [20, 40]])) === "[[],[],[11]]", "the same ranges again change nothing");
+    const two = foldChanges(c.known, [[0, 10], [20, 25], [50, 60]]);
+    assert(show(two) === "[[26],[],[11,26]]", "a second fold is the only news: " + show(two));
+  });
+
+  test("a fold is unfolded only when its line is on screen with no break after it", () => {
+    assert(show(foldChanges([11, 26], [[0, 10], [20, 60]])) === "[[],[26],[11]]", "one of two opened: " + show(foldChanges([11, 26], [[0, 10], [20, 60]])));
+    assert(show(foldChanges([11], [[40, 70]])) === "[[],[],[11]]", "scrolled out of view, it is still folded for all anyone can tell");
+    assert(show(foldChanges([31], [[0, 30]])) === "[[],[],[31]]", "on the last visible line its hidden lines are below the window, so no break shows and nothing is concluded");
+    assert(show(foldChanges([11], [[0, 31]])) === "[[],[11],[]]", "a line further up and it is plainly open");
+    assert(show(foldChanges([11], [])) === "[[],[],[11]]", "no ranges, no news");
   });
 }
 
