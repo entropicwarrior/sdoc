@@ -96,6 +96,74 @@ const nodeIo = {
   exists: (p) => fs.existsSync(p)
 };
 
+// The hooks module as the engine would run it: register called with an on()
+// that keeps the hooks, over a $ whose calls are recorded in calls ("fs.list
+// /p"). rules: the permission verdict by tool name or path, allow when not
+// given, a function to throw. answers: what the person answers, in turn; with
+// none, no one can be asked. raise(event, e, beneath) runs the event's hooks,
+// each reaching the next through next(), and beneath under them all.
+function fakeEngine(register, io, { rules = {}, answers = [], root = "/p", stored } = {}) {
+  const calls = [];
+  const hooks = [];
+  const tools = [];
+  const questions = [];
+  let state = stored;
+  const record = (name, fn) => async (...args) => {
+    calls.push([name, typeof args[0] === "string" ? args[0] : ""].join(" ").trim());
+    return fn(...args);
+  };
+  const $ = {
+    plugin: { root: "/plugin" },
+    session: {
+      root: record("session.root", () => root), cwd: record("session.cwd", () => root),
+      usage: record("session.usage", () => ({ startedAt: 1, context: { tokens: 10 } })), messages: record("session.messages", () => [])
+    },
+    fs: {
+      read: record("fs.read", io.read), list: record("fs.list", io.list), exists: record("fs.exists", io.exists),
+      stat: record("fs.stat", (p) => ({ kind: p in io.store ? "file" : "dir", realPath: p }))
+    },
+    tool: {
+      register: record("tool.register", (spec) => { tools.push(spec); return { tool: "mcp__sdoc-lexica__" + spec.name }; }),
+      check: record("tool.check", ({ tool, input }) => {
+        const rule = rules[tool === "Read" ? input.file_path : tool];
+        return typeof rule === "function" ? rule() : rule || { decision: "allow" };
+      })
+    },
+    agent: { register: record("agent.register", (spec) => ({ agent: "sdoc-lexica:" + spec.name })), list: record("agent.list", () => []) },
+    state: { get: record("state.get", () => ({ value: state })), set: record("state.set", (ref, value) => { state = JSON.parse(JSON.stringify(value)); }) },
+    store: { get: record("store.get", () => undefined), set: record("store.set", () => {}), delete: record("store.delete", () => {}), keys: record("store.keys", () => []) },
+    ui: {
+      log: () => {},
+      ask: async (question) => {
+        questions.push(question);
+        if (!answers.length) throw new Error("no one to ask");
+        return answers.shift();
+      }
+    },
+    clock: { now: record("clock.now", () => 0) },
+    process: { run: record("process.run", () => ({ exitCode: 1, stdout: "", stderr: "" })) }
+  };
+  register((event, matcher, hook) => {
+    const entry = typeof matcher === "function" ? { event, matcher: {}, hook: matcher } : { event, matcher, hook };
+    hooks.push(entry);
+    return { catch: (handler) => { entry.onFail = handler; } };
+  }, {});
+  const matches = (want, value) => (want instanceof RegExp ? want.test(String(value)) : want === value);
+  const raise = (event, e, beneath = async () => ({})) => {
+    const chain = hooks.filter((h) => h.event === event && Object.entries(h.matcher).every(([key, want]) => matches(want, e[key])));
+    const run = (i) => async (input) => {
+      if (i === chain.length) return beneath(input);
+      const next = Object.assign((x) => { next.called = true; return run(i + 1)(x); }, { called: false });
+      try { return await chain[i].hook($, input, next); } catch (err) {
+        if (!chain[i].onFail) throw err;
+        return chain[i].onFail($, input, next);
+      }
+    };
+    return run(0)(e);
+  };
+  return { calls, tools, questions, raise, state: () => state };
+}
+
 function doc({ id = "doc", title = "Doc", signposts = "", body = "" } = {}) {
   return `# ${title} @${id}\n{\n    @meta {\n        type: doc\n\n        sdoc-version: 0.2\n    }\n${signposts}\n${body}\n}\n`;
 }
@@ -142,6 +210,7 @@ function bigDoc(sections) {
 
 async function main() {
   const handlers = await import(pathToFileURL(path.join(PLUGIN, "hooks", "handlers.mjs")).href);
+  const { register } = await import(pathToFileURL(path.join(PLUGIN, "hooks", "register.mjs")).href);
   const esmSdoc = await import(pathToFileURL(path.join(PLUGIN, "lib", "sdoc.mjs")).href);
   const esmKb = await import(pathToFileURL(path.join(PLUGIN, "lib", "knowledge-base.mjs")).href);
 
@@ -2040,10 +2109,9 @@ async function main() {
     const source = fs.readFileSync(path.join(PLUGIN, "hooks", "register.mjs"), "utf8");
     assert(/on\("prompt\.mention", \{ path: \/\\\.sdoc\(#\[\^\/\]\*\)\?\$\/i \}/.test(source), "prompt.mention");
     assert(/on\("prompt\.autocomplete", \{ token: \/\^@\[\^\\s#\]\+\\\.sdoc#\[\\w-\]\*\$\/i \}/.test(source), "prompt.autocomplete");
-    assert(/on\("session\.end"[\s\S]*allowed\.clear\(\)/.test(source), "session allowances end with the session");
   });
 
-  await test("a tool call's paths are put to the check as Read of a file, Glob of a directory", () => {
+  await test("a tool call's paths are put to the check as a Read, a directory's too", () => {
     assertEqual(handlers.toolRequests("list", { paths: ["docs", "/x"] }, "/p"), [{ path: "/p/docs", kind: "dir" }, { path: "/x", kind: "dir" }]);
     assertEqual(handlers.toolRequests("search", { query: "q" }, "/p"), [], "the lexica/ dirs: none named");
     assertEqual(handlers.toolRequests("check", { file_paths: ["a.sdoc"] }, "/p"), [{ path: "/p/a.sdoc", kind: "file" }]);
@@ -2052,23 +2120,40 @@ async function main() {
       "an .sdoc file among paths is checked as the file it is");
     assertEqual(handlers.toolRequests("search", { query: "q", paths: ["lexica/a.sdoc"] }, "/p"), [{ path: "/p/lexica/a.sdoc", kind: "file" }]);
     assertEqual(handlers.checkRequest({ path: "/p/a.sdoc", kind: "file" }), { tool: "Read", input: { file_path: "/p/a.sdoc" } });
-    assertEqual(handlers.checkRequest({ path: "/x", kind: "dir" }), { tool: "Glob", input: { pattern: "**/*.sdoc", path: "/x" } });
+    assertEqual(handlers.checkRequest({ path: "/x", kind: "dir" }), { tool: "Read", input: { file_path: "/x" } }, "a session may have no Glob, and a check of it then throws");
   });
 
-  // io whose permission settings deny reading the paths given (a Read rule).
-  const denying = (io, paths) => ({ ...io, denied: async (p) => paths.includes(p) });
+  // io whose permission settings have a Read rule for the paths given: denied,
+  // or with "ask", asked about.
+  const ruled = (io, paths, decision = "deny") => ({ ...io, check: async ({ input }) =>
+    (paths.includes(input.file_path) ? { decision, rule: "Read(./private/**)" } : { decision: "allow" }) });
+  const failing = (io) => ({ ...io, check: async () => { throw new Error("timed out"); } });
 
-  await test("readDenied: a deny as written or where a link leads; no io.denied, or a failing check, denies nothing", async () => {
-    const io = denying({ realPath: async (p) => (p === "/p/link.sdoc" ? "/p/secret.sdoc" : p) }, ["/p/secret.sdoc"]);
-    assertEqual(await handlers.readDenied(io, "/p/secret.sdoc"), true);
-    assertEqual(await handlers.readDenied(io, "/p/link.sdoc"), true, "through a link");
-    assertEqual(await handlers.readDenied(io, "/p/open.sdoc"), false);
-    assertEqual(await handlers.readDenied({}, "/p/secret.sdoc"), false);
-    assertEqual(await handlers.readDenied({ denied: async () => { throw new Error("x"); } }, "/p/a.sdoc"), false);
+  await test("readBarred: a deny or a rule's ask, as written or where a link leads, and a check that fails; not the mode's own ask", async () => {
+    const links = { realPath: async (p) => (p === "/p/link.sdoc" ? "/p/secret.sdoc" : p) };
+    for (const decision of ["deny", "ask"]) {
+      const io = ruled(links, ["/p/secret.sdoc"], decision);
+      assertEqual([await handlers.readBarred(io, "/p/secret.sdoc"), await handlers.readBarred(io, "/p/link.sdoc"), await handlers.readBarred(io, "/p/open.sdoc")],
+        [decision, decision, null]);
+    }
+    assertEqual(await handlers.readBarred({ check: async () => ({ decision: "ask" }) }, "/x/a.sdoc"), null, "no rule: a path outside the project, allowed when the call named it");
+    assertEqual(await handlers.readBarred({ check: async () => ({ decision: "ask", plugin: "guard" }) }, "/p/a.sdoc"), "ask", "another plugin's ask is someone's too");
+    assertEqual(await handlers.readBarred(failing({}), "/p/a.sdoc"), "failed", "a check that throws lets nothing through");
+    assertEqual(await handlers.readBarred({ check: async () => undefined }, "/p/a.sdoc"), "failed", "nor does one with no verdict");
+    assertEqual(await handlers.readBarred({}, "/p/a.sdoc"), null);
+  });
+
+  await test("covers: a directory allows the .sdoc files under it, and nothing else there; a file or a tool, itself", () => {
+    const dir = [{ path: "/n", kind: "dir" }];
+    const can = (allowed, path, kind = "file") => handlers.covers(allowed, { path, kind });
+    assertEqual([can(dir, "/n/a.sdoc"), can(dir, "/n/sub/b.sdoc"), can(dir, "/n/sub", "dir"), can(dir, "/n", "dir")], [true, true, true, true]);
+    assertEqual([can(dir, "/n/private.md"), can(dir, "/notes/a.sdoc"), can(dir, "/", "dir")], [false, false, false]);
+    const file = [{ path: "/n/a.sdoc", kind: "file" }, { path: "t", kind: "tool" }];
+    assertEqual([can(file, "/n/a.sdoc"), can(file, "/n/b.sdoc"), can(file, "/n", "dir"), can(file, "t", "tool"), can(file, "u", "tool")], [true, false, false, true, false]);
   });
 
   await test("list, search and backlinks leave out the files the permission settings deny, and say how many", async () => {
-    const io = denying(memoryIo({
+    const io = ruled(memoryIo({
       "/p/lexica/a.sdoc": doc({ id: "a", body: "    # A @a\n    {\n        Open words on fsync.\n    }" }),
       "/p/lexica/private/s.sdoc": doc({ id: "s", signposts: "    @about {\n        Secret summary.\n    }", body: "    # S @s\n    {\n        Secret fsync, see [a](../a.sdoc#a).\n    }" })
     }), ["/p/lexica/private/s.sdoc"]);
@@ -2088,14 +2173,37 @@ async function main() {
     const storage = memoryStore();
     const io = { ...files, storage, now: async () => NOW * 1000 };
     assert((await handlers.knowledgeIndex(io, "/s")).includes("Secret summary."), "cached while allowed");
-    const index = await handlers.knowledgeIndex(denying(io, ["/s/lexica/s.sdoc"]), "/s");
+    const index = await handlers.knowledgeIndex(ruled(io, ["/s/lexica/s.sdoc"]), "/s");
     assert(!index.includes("Secret") && index.includes("lexica/a.sdoc") && index.endsWith("(1 .sdoc file left out: the permission settings deny reading it.)"), index);
-    const brief = await handlers.subagentBriefing(denying(io, ["/s/lexica/s.sdoc"]), "/s");
+    const brief = await handlers.subagentBriefing(ruled(io, ["/s/lexica/s.sdoc"]), "/s");
     assert(!brief.includes("Secret"), "the brief too");
   });
 
-  await test("a file the permission settings deny: not followed from a guide, not watched by Edit or Bash, offered no ids", async () => {
-    const io = denying(memoryIo({ "/p/x.sdoc": PLAIN, "/p/lexica/rules.sdoc": RULES, "/p/lexica/a.sdoc": GUIDED }), ["/p/lexica/rules.sdoc", "/p/lexica/a.sdoc"]);
+  await test("a file a rule asks about is left out of a walk as a denied one is, and said, until the person allows it", async () => {
+    const files = memoryIo({ "/p/lexica/a.sdoc": GUIDED, "/p/lexica/private/s.sdoc": PLAIN.replace("Plain file.", "Secret summary.") });
+    const io = ruled(files, ["/p/lexica/private/s.sdoc"], "ask");
+    const said = "(1 .sdoc file left out: the permission settings ask before reading it, and a tool call that names one asks the person.)";
+    const index = await handlers.knowledgeIndex(io, "/p");
+    assert(!index.includes("Secret") && index.endsWith(said), index);
+    const list = async (allowed) => (await handlers.runTool({ ...io, allowed }, "list", {}, { cwd: "/p" })).text;
+    assert(!(await list()).includes("Secret") && (await list()).endsWith(said), await list());
+    for (const entry of [{ path: "/p/lexica/private/s.sdoc", kind: "file" }, { path: "/p/lexica", kind: "dir" }]) {
+      const text = await list([entry]);
+      assert(text.includes("Secret summary.") && !text.includes("left out"), `allowed as a ${entry.kind}: ${text}`);
+    }
+  });
+
+  await test("a file whose permission check fails is not read: left out of the index and of every walk, and said", async () => {
+    const io = failing(memoryIo({ "/p/lexica/a.sdoc": GUIDED, "/p/lexica/b.sdoc": PLAIN }));
+    const index = await handlers.knowledgeIndex(io, "/p");
+    assert(!index.includes("a.sdoc") && index.endsWith("(2 .sdoc files left out: the permission check failed for them.)"), index);
+    const { text } = await handlers.runTool(io, "search", { query: "brace" }, { cwd: "/p" });
+    assert(text.includes("2 .sdoc files left out: the permission check failed for them"), text);
+  });
+
+  await test("a file the permission settings deny or ask about: not followed from a guide, not watched by Edit or Bash, offered no ids", async () => {
+    for (const decision of ["deny", "ask"]) {
+    const io = ruled(memoryIo({ "/p/x.sdoc": PLAIN, "/p/lexica/rules.sdoc": RULES, "/p/lexica/a.sdoc": GUIDED }), ["/p/lexica/rules.sdoc", "/p/lexica/a.sdoc"], decision);
     assertEqual(await handlers.linkedSections(io, "/p/x.sdoc", "[a](lexica/rules.sdoc#spec-rules)", "/p"), { text: "", count: 0 });
     const before = await handlers.beforeEdit(io, handlers.createState(), { filePath: "/p/lexica/a.sdoc", cwd: "/p" });
     assertEqual(before, { snapshot: null, guide: null }, "not the guide of a file it may not read");
@@ -2103,6 +2211,7 @@ async function main() {
     assertEqual(await handlers.afterEdit(io, { filePath: "/p/lexica/a.sdoc", snapshot: before.snapshot, cwd: "/p" }), null, "nor its findings");
     assertEqual((await handlers.beforeBash(io, { command: "sed -i 's/a/b/' lexica/a.sdoc x.sdoc", cwd: "/p" })).size, 1, "only the file it may read");
     assertEqual(await handlers.mentionSuggestions(io, { token: "@lexica/a.sdoc#", cwd: "/p" }), []);
+    }
   });
 
   // A permission check and a person, scripted: verdicts by path (allow when
@@ -2132,8 +2241,10 @@ async function main() {
   await test("ownToolRequest: the call under the tool's full name, with only its own arguments", async () => {
     const request = handlers.ownToolRequest("search", { query: "wal", paths: ["lexica"], agentId: "a1", tool_use_id: "t" }, "mcp__sdoc-lexica__search");
     assertEqual(request, { tool: "mcp__sdoc-lexica__search", input: { query: "wal", paths: ["lexica"] } });
-    const source = fs.readFileSync(path.join(PLUGIN, "hooks", "register.mjs"), "utf8");
-    assert(/own\.decision === "deny" && own\.rule/.test(source), "only a settings rule denies the tool by name");
+    assertEqual(handlers.callRequests("search", { query: "wal", paths: ["lexica"] }, "/p", "mcp__sdoc-lexica__search"), [
+      { path: "mcp__sdoc-lexica__search", kind: "tool", request },
+      { path: "/p/lexica", kind: "dir" }
+    ], "the tool is put to the check first, then its paths");
   });
 
   await test("consent: a deny stands with its reason, inside the project too, and asks nothing", async () => {
@@ -2145,7 +2256,7 @@ async function main() {
     assertEqual((await handlers.consent([{ path: "/p/a.sdoc", kind: "file" }], deps(bare))).deny, "mcp__sdoc-lexica__outline may not read a.sdoc: denied by Read(./a.sdoc)");
   });
 
-  await test("consent: allowed, or an ask inside the project or the plugin, runs without a question", async () => {
+  await test("consent: allowed, or the mode's own ask inside the project or the plugin, runs without a question", async () => {
     const perm = permissions({ "/p/lexica/a.sdoc": outside, "/plugin/skills/guide.sdoc": outside });
     const paths = [{ path: "/p/lexica/a.sdoc", kind: "file" }, { path: "/plugin/skills/guide.sdoc", kind: "file" }, { path: "/y/c.sdoc", kind: "file" }];
     assertEqual(await handlers.consent(paths, deps(perm)), { allow: true });
@@ -2154,38 +2265,78 @@ async function main() {
     assertEqual(await handlers.consent([], deps(permissions())), { allow: true }, "no path named");
   });
 
+  const askedFor = { decision: "ask", rule: "Read(./lexica/private/**)" };
+  const PRIVATE = { path: "/p/lexica/private/x.sdoc", kind: "file" };
+
+  await test("consent: an ask a rule makes asks the person inside the project too, naming the rule", async () => {
+    const perm = permissions({ [PRIVATE.path]: askedFor }, ["Allow once", "Deny"]);
+    assertEqual(await handlers.consent([PRIVATE], deps(perm)), { allow: true, granted: [PRIVATE] });
+    assertEqual(perm.questions, ["Allow mcp__sdoc-lexica__outline to read lexica/private/x.sdoc? The permission settings ask first: Read(./lexica/private/**)."]);
+    assertEqual((await handlers.consent([PRIVATE], deps(perm))).deny, "The user did not allow mcp__sdoc-lexica__outline to read lexica/private/x.sdoc.");
+    const alone = permissions({ [PRIVATE.path]: askedFor }, [() => { throw new Error("no one to ask"); }]);
+    assertEqual((await handlers.consent([PRIVATE], deps(alone))).deny,
+      "mcp__sdoc-lexica__outline may not read lexica/private/x.sdoc unless the person allows it (Read(./lexica/private/**)), and no one answered.");
+  });
+
+  await test("consent: a check that throws or gives no verdict refuses the call, inside the project too, and asks nothing", async () => {
+    for (const [check, why] of [[async () => { throw new Error("timed out"); }, "timed out"], [async () => undefined, "it gave no verdict"]]) {
+      const perm = { ...permissions({}, ["Allow once"]), check };
+      assertEqual(await handlers.consent([{ path: "/p/lexica/a.sdoc", kind: "file" }], deps(perm)),
+        { deny: `mcp__sdoc-lexica__outline may not read lexica/a.sdoc: the permission check failed (${why}).` });
+      assertEqual(perm.questions, []);
+    }
+  });
+
+  await test("consent: the tool itself: a rule's deny refuses, its ask asks, a failed check refuses; the mode's own verdict is passed over", async () => {
+    const tool = "mcp__sdoc-lexica__outline";
+    const entries = handlers.callRequests("outline", { file_path: "lexica/a.sdoc" }, "/p", tool);
+    const decide = async (own, answers) => {
+      const asked = [];
+      const verdict = await handlers.consent(entries, { ...deps({}), ask: async (q) => { asked.push(q); return answers.shift(); },
+        check: async (r) => (r.tool === "Read" ? { decision: "allow" } : own()) });
+      return [verdict, asked];
+    };
+    assertEqual((await decide(() => ({ decision: "deny", rule: tool })))[0], { deny: `${tool} may not run: denied by ${tool}` });
+    const [allowedOnce, asked] = await decide(() => ({ decision: "ask", rule: tool }), ["Allow once"]);
+    assertEqual([allowedOnce.allow, asked], [true, [`Allow ${tool} to run? The permission settings ask first: ${tool}.`]]);
+    assertEqual((await decide(() => { throw new Error("boom"); }))[0], { deny: `${tool} may not run: the permission check failed (boom).` });
+    for (const own of [{ decision: "ask" }, { decision: "deny" }]) assertEqual(await decide(() => own), [{ allow: true }, []]);
+  });
+
   await test("consent: an ask outside the project asks once; Allow once lets this call through only", async () => {
     const perm = permissions({ "/x/a.sdoc": outside, "/x/b.sdoc": outside }, ["Allow once", "Deny"]);
-    const allowed = new Set();
+    const allowed = [];
     const paths = [{ path: "/x/a.sdoc", kind: "file" }, { path: "/x/b.sdoc", kind: "file" }];
-    assertEqual(await handlers.consent(paths, deps(perm, { allowed })), { allow: true });
+    assertEqual(await handlers.consent(paths, deps(perm, { allowed })), { allow: true, granted: paths });
     assertEqual(perm.questions, ["Allow mcp__sdoc-lexica__outline to read /x/a.sdoc, /x/b.sdoc, outside the project?"]);
-    assertEqual(allowed.size, 0);
+    assertEqual(allowed, []);
     assertEqual(await handlers.consent(paths, deps(perm, { allowed })), { deny: "The user did not allow mcp__sdoc-lexica__outline to read /x/a.sdoc, /x/b.sdoc." });
     assertEqual(perm.questions.length, 2, "asked again");
   });
 
-  await test("consent: Allow for this session covers what the question named, a file or a directory's subtree, until cleared", async () => {
-    const perm = permissions({ "/x/docs/a.sdoc": outside, "/x/docs/b.sdoc": outside, "/y": outside, "/y/deep/c.sdoc": outside }, ["Allow for this session", "Deny", "Allow for this session"]);
-    const allowed = new Set();
-    assertEqual(await handlers.consent([{ path: "/x/docs/a.sdoc", kind: "file" }], deps(perm, { allowed })), { allow: true });
-    assertEqual([...allowed], ["/x/docs/a.sdoc"], "the file, not its directory");
-    assertEqual(await handlers.consent([{ path: "/x/docs/a.sdoc", kind: "file" }], deps(perm, { allowed })), { allow: true });
+  await test("consent: Allow for this session covers what the question named, a file or a directory's .sdoc files, and nothing else", async () => {
+    const perm = permissions({ "/x/docs/a.sdoc": outside, "/x/docs/b.sdoc": outside, "/y": outside, "/y/deep/c.sdoc": outside, "/y/private.md": outside },
+      ["Allow for this session", "Deny", "Allow for this session", "Deny"]);
+    const allowed = [];
+    const ask = (path, kind = "file", more = {}) => handlers.consent([{ path, kind }], deps(perm, { allowed, ...more }));
+    assert((await ask("/x/docs/a.sdoc")).allow);
+    assertEqual(allowed, [{ path: "/x/docs/a.sdoc", kind: "file" }], "the file, not its directory");
+    assertEqual(await ask("/x/docs/a.sdoc"), { allow: true });
     assertEqual(perm.questions.length, 1, "the file is not asked about again");
-    assert((await handlers.consent([{ path: "/x/docs/b.sdoc", kind: "file" }], deps(perm, { allowed }))).deny, "a file beside it is asked about");
-    await handlers.consent([{ path: "/y", kind: "dir" }], deps(perm, { allowed, tool: "mcp__sdoc-lexica__search" }));
+    assert((await ask("/x/docs/b.sdoc")).deny, "a file beside it is asked about");
+    await ask("/y", "dir", { tool: "mcp__sdoc-lexica__search" });
     assertEqual(perm.questions[2], "Allow mcp__sdoc-lexica__search to read the .sdoc files under /y, outside the project?");
-    assert(allowed.has("/y"), "a directory allows itself");
-    assertEqual(await handlers.consent([{ path: "/y/deep/c.sdoc", kind: "file" }], deps(perm, { allowed })), { allow: true });
-    assertEqual(perm.questions.length, 3, "and its subtree");
-    const denied = permissions({ "/x/docs/c.sdoc": { decision: "deny", reason: "no" } });
-    assert((await handlers.consent([{ path: "/x/docs/c.sdoc", kind: "file" }], deps(denied, { allowed }))).deny, "a deny still stands in an allowed directory");
+    assertEqual(await ask("/y/deep/c.sdoc"), { allow: true });
+    assertEqual(perm.questions.length, 3, "an .sdoc file under it is not asked about");
+    assert((await ask("/y/private.md")).deny && perm.questions.length === 4, "a file of another kind under it is: the question did not name it");
+    const denied = permissions({ "/y/d.sdoc": { decision: "deny", reason: "no" } });
+    assert((await handlers.consent([{ path: "/y/d.sdoc", kind: "file" }], deps(denied, { allowed }))).deny, "a deny still stands in an allowed directory");
   });
 
   await test("consent: a path is checked where it leads too, and the real path asked about", async () => {
     const io = { realPath: async (p) => p === "/p/lexica/link.sdoc" ? "/etc/secret.sdoc" : p };
     const perm = permissions({ "/etc/secret.sdoc": outside }, ["Allow once"]);
-    assertEqual(await handlers.consent([{ path: "/p/lexica/link.sdoc", kind: "file" }], deps(perm, { io })), { allow: true });
+    assertEqual((await handlers.consent([{ path: "/p/lexica/link.sdoc", kind: "file" }], deps(perm, { io }))).allow, true);
     assertEqual(perm.checked, ["Read /p/lexica/link.sdoc", "Read /etc/secret.sdoc"]);
     assertEqual(perm.questions, ["Allow mcp__sdoc-lexica__outline to read /etc/secret.sdoc, outside the project?"]);
     const denied = permissions({ "/etc/secret.sdoc": { decision: "deny", reason: "denied" } });
@@ -2214,7 +2365,7 @@ async function main() {
     const both = Promise.all([handlers.consent(paths, deps(perm, { pending })), handlers.consent(paths, deps(perm, { pending }))]);
     while (!answer) await new Promise((resolve) => setImmediate(resolve));
     answer("Allow once");
-    assertEqual(await both, [{ allow: true }, { allow: true }]);
+    assertEqual((await both).map((v) => v.allow), [true, true]);
     assertEqual(perm.questions.length, 1);
     assertEqual(pending.size, 0, "settled questions are let go");
   });
@@ -2222,15 +2373,59 @@ async function main() {
   await test("consent notes what it decided", async () => {
     const { io, lines } = withLog(memoryIo({}));
     const perm = permissions({ "/x/a.sdoc": outside, "/p/s.sdoc": { decision: "deny", rule: "Read(./s.sdoc)" } }, ["Allow for this session"]);
-    const allowed = new Set();
+    const allowed = [];
     await handlers.consent([{ path: "/x/a.sdoc", kind: "file" }], deps(perm, { io, allowed }));
     await handlers.consent([{ path: "/x/a.sdoc", kind: "file" }], deps(perm, { io, allowed }));
     await handlers.consent([{ path: "/p/s.sdoc", kind: "file" }], deps(perm, { io, allowed }));
     assertEqual(lines, [
-      "tool outline: /x/a.sdoc allowed for this session",
+      "tool outline: allowed for this session to read /x/a.sdoc",
       "tool outline: /x/a.sdoc allowed earlier in this session",
       "tool outline: refused, the permission settings deny Read of s.sdoc (Read(./s.sdoc))"
     ]);
+  });
+
+  // ============================================================
+  console.log("\n--- The hooks module, driven ---");
+
+  const OWN = "mcp__sdoc-lexica__";
+  const WITH = { "/p/lexica/a.sdoc": GUIDED, "/p/lexica/private/s.sdoc": PLAIN.replace("Plain file.", "Secret summary.") };
+  const started = async (files, options) => {
+    const engine = fakeEngine(register, memoryIo(files), options);
+    await engine.raise("session.start", {});
+    return engine;
+  };
+
+  await test("a rule that asks about a path: out of the index, asked about when a call names it, and answered once allowed", async () => {
+    const ask = { decision: "ask", rule: "Read(./lexica/private/**)" };
+    const rules = { "/p/lexica/private": ask, "/p/lexica/private/s.sdoc": ask };
+    const engine = await started(WITH, { rules, answers: ["Allow once", "Deny", "Allow for this session"] });
+    const index = (await engine.raise("prompt.submit", { text: "hi" }, async (e) => e)).context[0];
+    assert(!index.includes("Secret") && index.includes("ask before reading it"), index);
+    const list = (paths) => engine.raise("tool.call", { tool: OWN + "list", paths });
+    assert((await list(["lexica/private"])).result.includes("Secret summary."), "allowed once: the call's own walk reads the files");
+    assert((await list(["lexica/private"])).deny.includes("did not allow"), "asked again, and denied");
+    assert((await list(["lexica/private"])).result.includes("Secret summary."));
+    assert((await list()).result.includes("Secret summary."), "allowed for the session: a walk that does not name it has it too");
+    assertEqual(engine.questions.length, 3);
+    assertEqual(engine.state().allowed, [{ path: "/p/lexica/private", kind: "dir" }], "kept, with what it allows");
+    const reloaded = await started(WITH, { rules, stored: engine.state() });
+    assert((await reloaded.raise("tool.call", { tool: OWN + "outline", file_path: "lexica/private/s.sdoc" })).result.includes("@other"), "a reload still knows it");
+    await reloaded.raise("session.end", { reason: "clear" });
+    assertEqual(reloaded.state().allowed, [], "and the session's end forgets it");
+  });
+
+  await test("a rule on the tool itself asks, and a permission check that fails refuses, whatever the path", async () => {
+    const outline = { tool: OWN + "outline", file_path: "lexica/a.sdoc" };
+    const asked = await started(WITH, { rules: { [OWN + "outline"]: { decision: "ask", rule: OWN + "outline" } }, answers: ["Allow once"] });
+    assert((await asked.raise("tool.call", outline)).result.includes("@guided"));
+    assertEqual(asked.questions, [`Allow ${OWN}outline to run? The permission settings ask first: ${OWN}outline.`]);
+    assert((await asked.raise("tool.call", outline)).deny.includes("no one answered"), "no one to ask");
+    const boom = () => { throw new Error("engine error"); };
+    for (const key of [OWN + "outline", "/p/lexica/a.sdoc"]) {
+      const failed = await started(WITH, { rules: { [key]: boom }, answers: ["Allow once"] });
+      assert((await failed.raise("tool.call", outline)).deny.includes("the permission check failed (engine error)"), key);
+      assertEqual(failed.questions, []);
+    }
   });
 
   // ============================================================
@@ -2302,7 +2497,7 @@ async function main() {
     let clock = 0;
     const io = {
       ...memoryIo({ "/p/lexica/a.sdoc": GUIDED, "/p/lexica/sub/b.sdoc": PLAIN }),
-      denied: async () => { clock += 5; return false; },
+      check: async () => { clock += 5; return { decision: "allow" }; },
       now: () => clock,
       log: (text) => lines.push(text)
     };

@@ -231,15 +231,16 @@ should be evaluated against.
 - The mod API is early access: `claude plugin validate plugins/sdoc-lexica` after a Claude
   Code update shows what it no longer accepts.
 - A tool call the mod answers itself skips Claude Code's permission check, which
-  runs beneath `next(e)`. `consent()` in handlers.mjs is the guard: it puts every
-  path a call names, as written and where it leads through links, to `$.tool.check`
-  as a Read (a file) or a Glob (a directory). A deny refuses, inside the project
-  too; an ask goes through in the project and the plugin and asks the person
-  elsewhere. Keep new tools behind it: list a new tool's paths in `toolPaths`, and
+  runs beneath `next(e)`. `consent()` in handlers.mjs is the guard: it puts the tool,
+  then every path a call names, as written and where it leads through links, to
+  `$.tool.check`, a path as a Read (a directory too: a session may have no Glob). A
+  deny refuses, inside the project too, and so does a check that fails. An ask from
+  a rule asks the person; the mode's default ask goes through in the project and the
+  plugin and asks elsewhere. Keep new tools behind it: list a new tool's paths in `toolPaths`, and
   give a directory parameter the kind `dir` in `toolRequests`, or it is checked as
   a file (`paths`, which takes both, gives each entry the kind of what it names). A file read without being named (a walk, a guide's linked sections, a
-  file an edit touches) goes through `readDenied`, or `withoutDenied` for a walk,
-  and is left out on a deny.
+  file an edit touches) goes through `readBarred`, or `withoutBarred` for a walk,
+  and is left out on a deny, a rule's ask or a failed check.
 - A skill is named after its folder (`skills/lexica/` is `/sdoc-lexica:lexica`); the
   frontmatter `name` does not change that.
 - `prompt.context`, `session.compact`, a compaction's `session.append` and

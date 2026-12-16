@@ -19,16 +19,16 @@
 //                    the findings an edit adds
 //   tool.call Bash   the same for an .sdoc file a command names and changes,
 //                    the guide coming after the change
-//   tool.call own    answers the plugin's tools, behind a permission guard, as
-//                    the engine's own check does not run for them: a deny
-//                    rule on the tool's name refuses it; then each path the
-//                    call names is put to the check a Read (a Glob, for a
-//                    directory) of it would get, as written and through
-//                    links. A deny refuses, inside the project too; an ask
-//                    goes through inside the project and the plugin, and
-//                    elsewhere asks the person (once, or for the session).
-//                    A file read unnamed (a walked directory's) is checked
-//                    too, through io.denied, and left out on a deny
+//   tool.call own    answers the plugin's tools, behind a permission guard
+//                    (consent), as the engine's own check does not run for
+//                    them: the tool, then each path the call names, is put to
+//                    the check, a path as a Read, as written and through
+//                    links. A deny refuses, inside the project too, and so
+//                    does a check that fails; an ask a rule makes asks the
+//                    person (once, or for the session), and so does any ask
+//                    outside the project and the plugin. A file read unnamed
+//                    (a walked directory's) is checked too, through io.check,
+//                    and left out unless it may be read unasked
 //   prompt.mention   @file.sdoc#id attaches the section the id names, and a
 //                    mentioned file's reading guide, as a Read does
 //   prompt.autocomplete
@@ -77,8 +77,7 @@ import {
   projectFor,
   mentionRead,
   mentionSuggestions,
-  toolRequests,
-  ownToolRequest,
+  callRequests,
   consent
 } from "./handlers.mjs";
 
@@ -151,19 +150,18 @@ async function runKept($, argv, init = {}) {
 }
 
 // $.fs.list gives each entry's size and mtimeMs too, which key the cache of
-// file descriptions kept in $.store. Each $ call is spelled out where it is
-// made: the engine accepts no other form (claude plugin validate says so).
-function ioOf($) {
+// file descriptions kept in $.store. allowed is what the person let the plugin
+// read ([{ path, kind }]). Each $ call is spelled out where it is made: the
+// engine accepts no other form (claude plugin validate says so).
+function ioOf($, allowed = []) {
   return {
     read: (path) => $.fs.read(path),
     list: (dir) => $.fs.list(dir),
     exists: (path) => $.fs.exists(path),
     realPath: (path) => realPathOf($, path),
     stat: (path) => $.fs.stat(path, { resolve: true }),
-    denied: async (path) => {
-      const verdict = await $.tool.check({ tool: "Read", input: { file_path: path } });
-      return Boolean(verdict && verdict.decision === "deny");
-    },
+    check: (request) => $.tool.check(request),
+    allowed,
     run: (argv, init) => runKept($, argv, init),
     now: () => nowOf($),
     storage: {
@@ -200,7 +198,9 @@ async function readBack($, held) {
     if (!value || typeof value !== "object") return;
     restoreState(held.state, value);
     for (const id of Array.isArray(value.briefed) ? value.briefed : []) held.subagents.briefed.add(id);
-    for (const path of Array.isArray(value.allowed) ? value.allowed : []) held.allowed.add(path);
+    for (const entry of Array.isArray(value.allowed) ? value.allowed : []) {
+      if (entry && typeof entry.path === "string" && typeof entry.kind === "string") held.allowed.push({ path: entry.path, kind: entry.kind });
+    }
     held.written = JSON.stringify(value);
     note($, "what the conversation was shown, read back after a reload");
   } catch { /* nothing kept */ }
@@ -239,9 +239,9 @@ export const register = (on, options = {}) => {
   // hasKnowledge is set at session.start, below; briefed holds the agents
   // dealt with, by the spawn hook (briefed or not) or by the fallback.
   const subagents = { hasKnowledge: false, briefed: new Set() };
-  // The paths the person let the tools read for this session, and the
-  // questions still open, so calls racing for the same paths ask once.
-  const allowed = new Set();
+  // What the person let the tools read for this session, [{ path, kind }], and
+  // the questions still open, so calls racing for the same paths ask once.
+  const allowed = [];
   const asked = new Map();
 
   // What restored and keep, above, work on.
@@ -297,7 +297,7 @@ export const register = (on, options = {}) => {
       note($, `${who}: not briefed (${e.fork ? "a fork, it has the conversation" : e.resume ? "resumed, it has its own" : "a workflow agent"})`);
       return seen(await next(e));
     }
-    const brief = await subagentBriefing(ioOf($), await projectOf($), { who, state });
+    const brief = await subagentBriefing(ioOf($, allowed), await projectOf($), { who, state });
     return seen(await next(brief ? { ...e, prompt: e.prompt + "\n\n" + brief } : e));
   }).catch(($, e, next) => next(e));
 
@@ -325,7 +325,7 @@ export const register = (on, options = {}) => {
       return result;
     }
     const who = `subagent ${agent.type} (agent ${e.agentId}, at its first tool call: the spawn hook did not see it)`;
-    return withContext(result, await subagentBriefing(ioOf($), await projectOf($), { who, state }));
+    return withContext(result, await subagentBriefing(ioOf($, allowed), await projectOf($), { who, state }));
   }).catch(($, e, next) => next(e));
 
   // Not prompt.context: the built-in security plugin passes over a user
@@ -351,7 +351,7 @@ export const register = (on, options = {}) => {
     } else {
       logger($)(`prompt: transcript not fetched; ${figures}`, { quiet: true });
     }
-    const index = await indexForPrompt(ioOf($), state, await projectOf($), { maxChars: indexChars });
+    const index = await indexForPrompt(ioOf($, allowed), state, await projectOf($), { maxChars: indexChars });
     // Given up on while it was built (its time ran out): the prompt goes
     // without it, so the next one carries it.
     if (index && next.signal && next.signal.aborted) state.indexSent = false;
@@ -364,7 +364,7 @@ export const register = (on, options = {}) => {
     if (!ran(result)) return result;
     await restored($, held);
     const cwd = await projectOf($);
-    const added = await afterRead(ioOf($), state, {
+    const added = await afterRead(ioOf($, allowed), state, {
       filePath: e.file_path, offset: e.offset, limit: e.limit, agentId: e.agentId, cwd
     });
     await keep($, held);
@@ -374,7 +374,7 @@ export const register = (on, options = {}) => {
   // A failure here never blocks an edit: the catch lets it run.
   on("tool.call", { tool: FILE_EDIT, file_path: SDOC_FILE }, async ($, e, next) => {
     await restored($, held);
-    const files = ioOf($);
+    const files = ioOf($, allowed);
     const cwd = await projectOf($);
     const before = await beforeEdit(files, state, { filePath: e.file_path, agentId: e.agentId, cwd });
     const result = await next(e);
@@ -389,7 +389,7 @@ export const register = (on, options = {}) => {
   // A command that fails may still have changed a file (sed ran, the next
   // step failed), so only a refused one is passed over.
   on("tool.call", { tool: "Bash", command: NAMES_SDOC }, async ($, e, next) => {
-    const files = ioOf($);
+    const files = ioOf($, allowed);
     const cwd = await projectOf($);
     const snapshot = await beforeBash(files, { command: e.command, cwd, shellCwd: await $.session.cwd() });
     const result = await next(e);
@@ -401,29 +401,18 @@ export const register = (on, options = {}) => {
   }).catch(($, e, next) => next(e));
 
   // Answering a call here skips the engine's permission check, which runs
-  // beneath next(e): the guard is this hook's own. Each path the call names
-  // is put to the check a Read of it would get (a Glob, for a directory), as
-  // written and where it leads. A deny refuses the call, inside the project
-  // too. An ask goes through in the project and the plugin (its bundled
-  // guide), as Read goes without a prompt there; elsewhere the person is
-  // asked, and may allow what was asked about for the session. With no one to ask
-  // (claude -p, or the question dismissed), the call is refused.
+  // beneath next(e): the guard is this hook's own, consent in handlers.mjs,
+  // over the tool and each path the call names. What the person allows for
+  // this call alone (granted) holds for the files its walk meets too.
   on("tool.call", { tool: OWN_TOOL }, async ($, e, next) => {
     const name = tools.get(e.tool);
     if (!name) return next(e);
     await restored($, held);
     const cwd = await projectOf($);
-    const io = ioOf($);
+    const io = ioOf($, allowed);
     io.log(`tool ${name}${e.agentId ? ` (agent ${e.agentId})` : ""}: project ${cwd}, shell ${await $.session.cwd()}`, { quiet: true });
-    // A settings rule denying the tool by name holds first. Only a rule: the
-    // mode's own verdict on a tool it cannot see is read-only is not ours.
-    const own = await $.tool.check(ownToolRequest(name, e, e.tool)).catch(() => undefined);
-    if (own && own.decision === "deny" && own.rule) {
-      note($, `tool ${name}: refused, the permission settings deny the tool (${own.rule})`);
-      return { deny: own.reason || `${e.tool} is denied by ${own.rule}.` };
-    }
-    const verdict = await consent(toolRequests(name, e, cwd), {
-      check: (request) => $.tool.check(request),
+    const verdict = await consent(callRequests(name, e, cwd, e.tool), {
+      check: io.check,
       ask: (question, options) => $.ui.ask(question, options),
       allowed,
       pending: asked,
@@ -434,7 +423,8 @@ export const register = (on, options = {}) => {
       cwd
     });
     if (verdict.deny !== undefined) return { deny: verdict.deny };
-    const { text, error } = await runTool(io, name, e, { cwd, state, agentId: e.agentId });
+    const open = { ...io, allowed: allowed.concat(verdict.granted || []) };
+    const { text, error } = await runTool(open, name, e, { cwd, state, agentId: e.agentId });
     await keep($, held);
     return error ? { deny: error } : { result: text };
   }).catch(($, e, next) => next.called ? next(e) : { deny: `${e.tool} failed.` });
@@ -454,7 +444,7 @@ export const register = (on, options = {}) => {
   const LINES = /^L(\d+)(?:-(\d+))?$/i;
   on("prompt.mention", { path: /\.sdoc(#[^/]*)?$/i }, async ($, e, next) => {
     const cwd = await projectOf($);
-    const io = ioOf($);
+    const io = ioOf($, allowed);
     const named = MENTIONED.exec(e.mention || "");
     const fragment = named ? named[2] : "";
     const path = fragment && e.path.endsWith("#" + fragment) ? e.path.slice(0, -fragment.length - 1) : e.path;
@@ -487,7 +477,7 @@ export const register = (on, options = {}) => {
   const outlines = {};
   on("prompt.autocomplete", { token: /^@[^\s#]+\.sdoc#[\w-]*$/i }, async ($, e, next) => {
     const given = await next(e);
-    const mine = await mentionSuggestions(ioOf($), { token: e.token, cwd: await projectOf($), cache: outlines });
+    const mine = await mentionSuggestions(ioOf($, allowed), { token: e.token, cwd: await projectOf($), cache: outlines });
     return mine.length ? { ...given, suggestions: [...given.suggestions, ...mine] } : given;
   }).catch(($, e, next) => next(e));
 
@@ -495,8 +485,8 @@ export const register = (on, options = {}) => {
     await restored($, held);
     resetState(state);
     note($, `conversation ended (${e.reason}): the index and the guides will be shown again`);
-    if (allowed.size) note($, `the paths allowed for the session are forgotten: ${[...allowed].join(", ")}`);
-    allowed.clear();
+    if (allowed.length) note($, `what was allowed for the session is forgotten: ${allowed.map((a) => a.path).join(", ")}`);
+    allowed.length = 0;
     asked.clear();
     await keep($, held);
     return next(e);

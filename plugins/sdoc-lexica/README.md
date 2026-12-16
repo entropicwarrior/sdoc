@@ -3,7 +3,7 @@
 Teaches Claude Code to read, write and navigate [SDOC](https://github.com/entropicwarrior/sdoc) files and Lexica knowledge trees (`lexica/` directories), a section at a time.
 
 - **Skills:** `/sdoc-lexica:authoring` covers the format, and `/sdoc-lexica:lexica` covers finding and maintaining project knowledge.
-- **Tools:** `mcp__sdoc-lexica__list`, `outline`, `read`, `search`, `guides`, `check` and `backlinks` (what links to a file or a section, before you rename or move it). They are read-only. Each path they name gets the permission check a Read of it would: inside the project they run without a prompt, a deny rule holds, and a path elsewhere is asked about.
+- **Tools:** `mcp__sdoc-lexica__list`, `outline`, `read`, `search`, `guides`, `check` and `backlinks` (what links to a file or a section, before you rename or move it). They are read-only. Each path they name gets the permission check a Read of it would: inside the project they run without a prompt unless a rule asks for one, a deny rule holds, and a path elsewhere is asked about.
 - **Hooks:**
   - A knowledge index on the first prompt, with how long ago git saw each file change.
   - The same index, shorter, in the task of each subagent Claude starts.

@@ -13,8 +13,11 @@
 //   io.realPath(p)  → optional: where p leads through links
 //   io.stat(p)      → optional: { kind, size, mtimeMs, realPath } of what p
 //                     leads to, as $.fs.stat with resolve; see followLinks
-//   io.denied(p)    → optional: true when the permission settings deny a Read
-//                     of p (register.mjs asks $.tool.check); see readDenied
+//   io.check(request)
+//                   → optional: the permission settings' verdict on a call,
+//                     { decision, reason?, rule? }, as $.tool.check; see readBarred
+//   io.allowed      → optional: what the person let the plugin read, for this
+//                     call or the session, [{ path, kind }]; see covers
 //   io.run(argv, { cwd, timeoutMs })
 //                   → optional: { exitCode, stdout, stderr } of a command run
 //                     with no shell; only git log, for when files last changed
@@ -25,8 +28,8 @@
 //
 // each possibly a promise. Paths are absolute; cwd is the session's directory.
 // Nothing here throws on a missing or unparsable file: the plugin stays quiet
-// rather than get in the way of the work. The permission check and the
-// question to the person are not in io: consent takes them as arguments.
+// rather than get in the way of the work. The question to the person is not in
+// io: only consent asks one, and takes it as an argument.
 //
 // What a hook adds to the conversation (the index, a subagent's brief, the
 // signposts, a refusal, the findings) states facts and says what each tool
@@ -208,52 +211,88 @@ async function readText(io, filePath) {
   }
 }
 
-// --- Files the permission settings deny ---
+// --- Files the permission settings keep from being read unasked ---
 //
 // consent() puts the paths a call names to the permission check. The files
 // the plugin reads without their being named (every file of a directory it
 // walks, the index's, the sections an editing guide links to, a file an Edit
 // or a command touches) are put to it here, one by one, as a Read, as written
-// and where they lead. Only a deny counts: an ask is consent's to settle, for
-// the call. A check that fails denies nothing, as consent takes it for an ask.
+// and where they lead. There is no one to ask about them, so one a rule asks
+// about is left alone as a denied one is, until the person allows it: a call
+// that names it is what asks. So is one the check failed for.
 
-// Whether the permission settings deny reading path. False without io.denied.
-export async function readDenied(io, path) {
-  if (!io.denied) return false;
-  const real = await realPath(io, path);
-  for (const p of real === path ? [path] : [path, real]) {
-    try {
-      if (await io.denied(p)) return true;
-    } catch { /* not a deny */ }
+// The permission settings' answer to request: the verdict, with explicit true
+// for an ask someone set (by: a rule, a setting, another plugin, the
+// organization) rather than the mode's default for a path outside the project;
+// decision "failed", with the reason, when the check threw or gave no verdict,
+// which allows nothing.
+async function verdictOn(check, request) {
+  let reason = "it gave no verdict";
+  try {
+    const verdict = await check(request);
+    if (verdict && ["allow", "ask", "deny"].includes(verdict.decision)) {
+      const by = verdict.rule || (verdict.plugin ? `the ${verdict.plugin} plugin` : verdict.setting) ||
+        (verdict.ceiling ? "the organization's settings" : undefined);
+      return { ...verdict, by, explicit: verdict.decision === "ask" && Boolean(by) };
+    }
+  } catch (err) {
+    reason = firstLine(err && err.message) || reason;
   }
-  return false;
+  return { decision: "failed", reason };
 }
 
-// io with every .sdoc file the permission settings deny left out of its
-// listings, so no walk over them reads one, nor takes its cached description:
-// { io, left, cost }, left holding the paths left out, and cost what the
-// checks took ({ files, ms }: the files checked, and the time spent waiting
-// on them, a directory's checked together), for the notes (checkCost).
+// Whether allowed, what the person let the plugin read ([{ path, kind }]),
+// covers an entry: a directory covers the .sdoc files under it, as its
+// question said, and the directories under it, whose .sdoc files those are;
+// anything else, itself.
+export function covers(allowed, { path, kind }) {
+  return (allowed || []).some((a) => (a.kind === "dir"
+    ? kind !== "tool" && kb.isInside(a.path, path) && (kind === "dir" || kb.isSdocFile(path))
+    : a.kind === kind && a.path === path));
+}
+
+// What keeps the plugin from reading the file at path unasked: "deny" or "ask"
+// for a rule that does, "failed" for a check that did, null for nothing. An
+// ask no rule made is not one: it is for a path outside the project, which a
+// call named and the person allowed (consent). Null without io.check.
+export async function readBarred(io, path) {
+  if (!io.check) return null;
+  const real = await realPath(io, path);
+  for (const p of real === path ? [path] : [path, real]) {
+    const entry = { path: p, kind: "file" };
+    const { decision, explicit } = await verdictOn(io.check, checkRequest(entry));
+    if (decision === "deny" || decision === "failed") return decision;
+    if (explicit && !covers(io.allowed, entry)) return "ask";
+  }
+  return null;
+}
+
+// io with every .sdoc file that may not be read unasked (readBarred) left out
+// of its listings, so no walk over them reads one, nor takes its cached
+// description: { io, left, cost }, left holding the paths left out by what
+// barred them, and cost what the checks took ({ files, ms }: the files checked,
+// and the time spent waiting on them, a directory's checked together), for the
+// notes (checkCost).
 //
 // Known limitation (docs/guide/claude-code-plugin.sdoc @plugin-limits): nothing is remembered between walks, so
 // every walk checks every file again. Not measured on a large tree yet; the
 // notes' figures say whether remembering the verdicts is worth it.
-export function withoutDenied(io) {
-  const left = new Set();
+export function withoutBarred(io) {
+  const left = { deny: new Set(), ask: new Set(), failed: new Set() };
   const cost = { files: 0, ms: 0 };
-  if (!io.denied) return { io, left, cost };
+  if (!io.check) return { io, left, cost };
   const list = async (dir) => {
     const entries = (await io.list(dir)) || [];
     const checked = entries.filter((e) => e.kind === "file" && kb.isSdocFile(e.name)).length;
     const start = checked ? await nowMs(io) : 0;
-    const denied = await Promise.all(entries.map((e) =>
-      e.kind === "file" && kb.isSdocFile(e.name) ? readDenied(io, kb.joinPath(dir, e.name)) : false));
+    const barred = await Promise.all(entries.map((e) =>
+      e.kind === "file" && kb.isSdocFile(e.name) ? readBarred(io, kb.joinPath(dir, e.name)) : null));
     if (checked) {
       cost.files += checked;
       cost.ms += await nowMs(io) - start;
     }
-    entries.forEach((e, i) => { if (denied[i]) left.add(kb.joinPath(dir, e.name)); });
-    return entries.filter((_, i) => !denied[i]);
+    entries.forEach((e, i) => { if (barred[i]) left[barred[i]].add(kb.joinPath(dir, e.name)); });
+    return entries.filter((_, i) => !barred[i]);
   };
   return { io: { ...io, list }, left, cost };
 }
@@ -339,20 +378,25 @@ async function onePerPlace(io, cwd, dirs) {
 }
 
 // The io a walk over dirs goes through: links inside the project followed
-// (followLinks), then the .sdoc files the permission settings deny left out
-// (withoutDenied). { io, left, outside }. An .sdoc file among dirs is reached
+// (followLinks), then the .sdoc files that may not be read unasked left out
+// (withoutBarred). { io, left, outside }. An .sdoc file among dirs is reached
 // through its directory's listing, so it is not one of the places walked.
 export function walkIo(io, cwd, dirs) {
   const links = followLinks(io, cwd, dirs.filter((d) => !kb.isSdocFile(d)));
-  const allowed = withoutDenied(links.io);
-  return { io: allowed.io, left: allowed.left, outside: links.outside, cost: allowed.cost };
+  const open = withoutBarred(links.io);
+  return { io: open.io, left: open.left, outside: links.outside, cost: open.cost };
 }
 
-// The lines that say what a walk left out, or "": the files the permission
-// settings deny, and the links that lead outside the project.
+// The lines that say what a walk left out, or "": the files that may not be
+// read unasked, by why, and the links that lead outside the project.
 function leftOutLine({ left, outside }) {
   const lines = [];
-  if (left.size) lines.push(`(${plural(left.size, ".sdoc file")} left out: the permission settings deny reading ${left.size === 1 ? "it" : "them"}.)`);
+  const files = (set, why) => {
+    if (set.size) lines.push(`(${plural(set.size, ".sdoc file")} left out: ${why(set.size === 1 ? "it" : "them")}.)`);
+  };
+  files(left.deny, (it) => `the permission settings deny reading ${it}`);
+  files(left.ask, (it) => `the permission settings ask before reading ${it}, and a tool call that names one asks the person`);
+  files(left.failed, (it) => `the permission check failed for ${it}`);
   if (outside && outside.size) {
     lines.push(`(${plural(outside.size, "symbolic link")} left out: ${outside.size === 1 ? "it leads" : "they lead"} outside the project.)`);
   }
@@ -492,6 +536,7 @@ export async function knowledgeIndex(io, cwd, { maxChars = indexBudget(), dirs, 
   ].join("\n");
   // Room for the closing line that says what was left out, and the one that
   // says what the permission settings left out.
+  const barred = walk.left.deny.size + walk.left.ask.size + walk.left.failed.size;
   const room = maxChars - head.length - 120 - (denied ? denied.length + 1 : 0);
   const size = (lines) => lines.reduce((n, line) => n + line.length + 1, 0);
   let titlesOnly = false;
@@ -514,7 +559,7 @@ export async function knowledgeIndex(io, cwd, { maxChars = indexBudget(), dirs, 
   if (denied) kept.push(denied);
   const index = head + kept.join("\n");
   const detail = (left ? `; titles only, and ${left} left out` : titlesOnly ? "; titles only" : "") +
-    (walk.left.size ? `; ${plural(walk.left.size, "file")} the permission settings deny left out` : "") +
+    (barred ? `; ${plural(barred, "file")} not to be read unasked left out` : "") +
     (walk.outside.size ? `; ${plural(walk.outside.size, "symbolic link")} leading outside the project left out` : "") +
     checkCost(walk);
   note(io, `index attached to the prompt: ${plural(files.length, "knowledge file")} from ` +
@@ -877,7 +922,7 @@ export async function mentionSuggestions(io, { token, cwd, cache }) {
   const m = /^(@[^\s#]+\.sdoc)#([\w-]*)$/i.exec(String(token));
   if (!m) return [];
   const filePath = kb.joinPath(cwd, m[1].slice(1));
-  if (!await insideProject(io, filePath, cwd) || await readDenied(io, filePath)) return [];
+  if (!await insideProject(io, filePath, cwd) || await readBarred(io, filePath)) return [];
   const text = await readText(io, filePath);
   if (text === null) return [];
   let outline;
@@ -940,7 +985,7 @@ async function realPath(io, path) {
 // often than one that is read. At most LINKED_GUIDE_CHARS in all; a section
 // that does not fit is named with its range instead, never cut. Only .sdoc
 // files inside the project are followed, as written and through links, and
-// none the permission settings deny reading.
+// none that may not be read unasked (readBarred).
 // { text, count }, text "" when the guide links to no section.
 export async function linkedSections(io, filePath, guide, cwd) {
   const parts = [];
@@ -954,7 +999,7 @@ export async function linkedSections(io, filePath, guide, cwd) {
     for (const target of paths) {
       if (!kb.isSdocFile(target) || !kb.isInside(cwd, target)) continue;
       const real = await realPath(io, target);
-      if (!roots.some((root) => kb.isInside(root, real)) || await readDenied(io, target)) continue;
+      if (!roots.some((root) => kb.isInside(root, real)) || await readBarred(io, target)) continue;
       const text = await readText(io, target);
       if (text !== null) return { target, text };
     }
@@ -998,7 +1043,7 @@ async function editingGuideOf(io, filePath, fileText, cwd) {
 
 // Before an edit of an .sdoc file: { snapshot, guide }. snapshot is the
 // file's findings now, so afterEdit reports only what the edit added; null
-// for a file the permission settings deny reading, which is left alone. guide
+// for a file that may not be read unasked (readBarred), which is left alone. guide
 // is its editing guide (editingGuideOf) when this agent has not been shown it
 // yet, for afterEdit to attach to the edit's result, else null. The edit is
 // never refused: the guide comes after it, as after a change through Bash.
@@ -1007,8 +1052,9 @@ async function editingGuideOf(io, filePath, fileText, cwd) {
 // does not go back to its edit leaves what the guide would have changed;
 // refusing the first edit once cost a round trip on every rename in the evals.
 export async function beforeEdit(io, state, { filePath, agentId, cwd }) {
-  if (await readDenied(io, filePath)) {
-    note(io, `Edit ${kb.shownPath(filePath, cwd)}: not read, the permission settings deny reading it`);
+  const barred = await readBarred(io, filePath);
+  if (barred) {
+    note(io, `Edit ${kb.shownPath(filePath, cwd)}: not read, ${BARRED[barred]}`);
     return { snapshot: null, guide: null };
   }
   const exists = await (async () => io.exists(filePath))().catch(() => false);
@@ -1191,14 +1237,14 @@ export function sdocPathsIn(command, cwd) {
 // null (and no findings) for one that does not exist yet. The findings are
 // taken now, as an edit's are, since the command may change what they depend
 // on: an rm makes a link to the file it removes broken before as after. A
-// file the permission settings deny reading is not watched. An empty map
+// file that may not be read unasked (readBarred) is not watched. An empty map
 // when it names none. The debug log says how long that took, as a command
 // that only reads the files (cat, grep) pays it too.
 export async function beforeBash(io, { command, cwd, shellCwd }) {
   const snapshot = new Map();
   const start = await nowMs(io);
   for (const filePath of sdocPathsIn(command, shellCwd || cwd)) {
-    if (await readDenied(io, filePath)) continue;
+    if (await readBarred(io, filePath)) continue;
     const text = await readText(io, filePath);
     snapshot.set(filePath, { text, findings: text === null ? [] : await findingsOf(io, filePath, text, cwd) });
   }
@@ -1533,7 +1579,7 @@ async function toolOutcome(io, name, input, { cwd, state, agentId }) {
 async function answerTool(io, name, input, { cwd, state, agentId, walked }) {
   const base = cwd;
   // The io for the directories a call walks (walkIo): links inside the
-  // project followed, the files the permission settings deny left out; the
+  // project followed, the files that may not be read unasked left out; the
   // answer says what was.
   let walk = null;
   const walking = (dirs) => {
@@ -1694,15 +1740,25 @@ async function answerTool(io, name, input, { cwd, state, agentId, walked }) {
 // --- Permissions ---
 //
 // A call the plugin answers itself skips the engine's permission check, so
-// its tools put each path they name to that check, as written and where it
-// leads: a Read of a file, a Glob of the .sdoc files under a directory. A
-// deny stands, inside the project too. An ask inside the project or the
-// plugin goes through, as reading there always has; elsewhere the person is
-// asked, once for the paths of one call, and may allow what it was asked
-// about for the rest of the session. With no one to ask, the call is refused.
+// its tools put themselves, then each path they name, to that check, the path
+// as a Read, as written and where it leads. A deny stands, inside the project
+// too, and so does a check that fails: what could not be checked is not read.
+// An ask is the person's to answer when someone set it (a rule on the tool or
+// the path), wherever the path is, as it would be for Read; the mode's default
+// ask goes through in the project and the plugin, as reading there always has,
+// and asks elsewhere. The person is asked once for one call, and may allow
+// what was asked about for the rest of the session. With no one to ask, the
+// call is refused.
 
 // The answers offered; anything typed under Other refuses.
 export const CONSENT_OPTIONS = ["Allow once", "Allow for this session", "Deny"];
+
+// What keeps a file from being read, as a note says it, by readBarred's answer.
+const BARRED = {
+  deny: "the permission settings deny reading it",
+  ask: "the permission settings ask before reading it",
+  failed: "the permission check failed for it"
+};
 
 // The paths a tool call names, each { path, kind }: "dir" for a directory
 // list, search or backlinks looks in, "file" for the rest. A path in paths is
@@ -1717,15 +1773,22 @@ export function toolRequests(name, input, cwd) {
     .concat(places.map((path) => ({ path, kind: kb.isSdocFile(path) ? "file" : "dir" })));
 }
 
-// The permission question for one path, as $.tool.check takes it.
-export function checkRequest({ path, kind }) {
-  return kind === "dir"
-    ? { tool: "Glob", input: { pattern: "**/*.sdoc", path } }
-    : { tool: "Read", input: { file_path: path } };
+// All a call puts to the check: itself, { path, kind: "tool" } with tool, its
+// full name, as the path, then the paths it names (toolRequests).
+export function callRequests(name, input, cwd, tool) {
+  return [{ path: tool, kind: "tool", request: ownToolRequest(name, input, tool) }, ...toolRequests(name, input, cwd)];
+}
+
+// The permission question for one entry, as $.tool.check takes it. A
+// directory is put to it as a Read too: a Read rule holds for a directory as
+// for what is under it (checked on 2.1.349), and a session may have no Glob,
+// for which the check throws.
+export function checkRequest({ path, request }) {
+  return request || { tool: "Read", input: { file_path: path } };
 }
 
 // The permission question for the call itself, under the tool's full name,
-// with only its own arguments: a deny rule naming the tool
+// with only its own arguments: a rule naming the tool
 // (mcp__sdoc-lexica__search) holds as it would for any other.
 export function ownToolRequest(name, input, tool) {
   const spec = TOOLS.find((t) => t.name === name);
@@ -1733,77 +1796,93 @@ export function ownToolRequest(name, input, tool) {
   return { tool, input: Object.fromEntries(keys.filter((k) => input[k] !== undefined).map((k) => [k, input[k]])) };
 }
 
-// Whether a call may read the paths it names: { allow: true } or { deny }.
+// Whether a call may go ahead: { allow: true }, with granted the entries the
+// person has just allowed, if any ([{ path, kind }], for io.allowed: what is
+// allowed once holds for this call's walk too); or { deny }.
 //
+//   entries         what the call puts to the check (callRequests)
 //   check(request)  → { decision, reason?, rule? }, as $.tool.check
 //   ask(question, options)
 //                   → the label chosen or the text typed under Other, as
 //                     $.ui.ask; rejects when no one can be asked
-//   allowed         the paths allowed for the session (a Set): a file, or a
-//                   directory with its subtree; "Allow for this session" adds
-//                   the paths the question named, and nothing around them
+//   allowed         what is allowed for the session ([{ path, kind }], added
+//                   to here): what "Allow for this session" was asked about,
+//                   and nothing around it (covers)
 //   pending         the questions still open (a Map), so calls racing for the
 //                   same paths ask once
-//   roots           where an ask goes through unasked: the project, the plugin
+//   roots           where the mode's default ask goes through: the project,
+//                   the plugin
 //   io              realPath and log, as elsewhere in this file
 //   tool, name      the call's full and short names, for the question and notes
 //   cwd             the project, for the paths shown and the refusal
-export async function consent(paths, { check, ask, allowed = new Set(), pending = new Map(), roots = [], io = {}, tool = "This tool", name = "tool", cwd = "" } = {}) {
+export async function consent(entries, { check, ask, allowed = [], pending = new Map(), roots = [], io = {}, tool = "This tool", name = "tool", cwd = "" } = {}) {
   const shown = (p) => kb.shownPath(p, cwd);
-  const what = (entries) => entries.map((e) => e.kind === "dir" ? `the .sdoc files under ${shown(e.path)}` : shown(e.path)).join(", ");
+  // What a question or a refusal is about: "read a.sdoc, the .sdoc files under
+  // b", or "run" for the tool itself.
+  const what = (list) => {
+    const read = list.filter((e) => e.kind !== "tool").map((e) => (e.kind === "dir" ? `the .sdoc files under ${shown(e.path)}` : shown(e.path)));
+    return read.length ? "read " + read.join(", ") : "run";
+  };
   const asking = [];
-  for (const entry of paths) {
-    const real = await realPath(io, entry.path);
+  for (const entry of entries) {
+    const real = entry.kind === "tool" ? entry.path : await realPath(io, entry.path);
     for (const path of real === entry.path ? [entry.path] : [entry.path, real]) {
-      const request = checkRequest({ path, kind: entry.kind });
-      let verdict;
-      try {
-        verdict = (await check(request)) || {};
-      } catch (err) {
-        note(io, `tool ${name}: the permission check failed (${err && err.message}), taken as an ask`);
-        verdict = { decision: "ask" };
+      const target = { path, kind: entry.kind };
+      const verdict = await verdictOn(check, checkRequest({ ...entry, path }));
+      if (verdict.decision === "failed") {
+        note(io, `tool ${name}: refused, the permission check failed (${verdict.reason})`);
+        return { deny: `${tool} may not ${what([target])}: the permission check failed (${verdict.reason}).` };
       }
-      if (verdict.decision === "deny") {
+      // The tool itself is denied only by what someone set: the mode's own
+      // verdict on a tool it cannot see is read-only is not ours.
+      if (verdict.decision === "deny" && (entry.kind !== "tool" || verdict.by)) {
         const why = verdict.reason || (verdict.rule ? `denied by ${verdict.rule}` : "denied by the permission settings");
-        note(io, `tool ${name}: refused, the permission settings deny ${request.tool} of ${shown(path)}${verdict.rule ? ` (${verdict.rule})` : ""}`);
-        return { deny: `${tool} may not read ${what([{ path, kind: entry.kind }])}: ${why}` };
+        note(io, `tool ${name}: refused, the permission settings deny ${entry.kind === "tool" ? "the tool" : "Read of " + shown(path)}${verdict.rule ? ` (${verdict.rule})` : ""}`);
+        return { deny: `${tool} may not ${what([target])}: ${why}` };
       }
-      if (verdict.decision === "allow" || roots.some((root) => kb.isInside(root, path))) continue;
-      if ([...allowed].some((dir) => kb.isInside(dir, path))) {
-        note(io, `tool ${name}: ${shown(path)} allowed earlier in this session`);
+      const inside = entry.kind === "tool" || roots.some((root) => kb.isInside(root, path));
+      if (verdict.decision !== "ask" || (inside && !verdict.explicit)) continue;
+      if (covers(allowed, target)) {
+        note(io, `tool ${name}: ${entry.kind === "tool" ? "" : shown(path) + " "}allowed earlier in this session`);
         continue;
       }
-      if (!asking.some((a) => a.path === path)) asking.push({ path, kind: entry.kind });
+      if (!asking.some((a) => a.path === path && a.kind === target.kind)) asking.push({ ...target, inside, by: verdict.explicit ? verdict.by : null });
     }
   }
   if (!asking.length) return { allow: true };
 
-  const key = asking.map((a) => a.path).sort().join("\n");
+  const rules = [...new Set(asking.map((a) => a.by).filter(Boolean))].join(", ");
+  const outside = asking.some((a) => a.kind !== "tool") && asking.every((a) => !a.inside);
+  const key = asking.map((a) => a.kind + " " + a.path).sort().join("\n");
   let answer;
   try {
     let question = pending.get(key);
     if (!question) {
-      question = Promise.resolve().then(() =>
-        ask(`Allow ${tool} to read ${what(asking)}, outside the project?`, { options: CONSENT_OPTIONS, header: "Permission" }));
+      const text = `Allow ${tool} to ${what(asking)}${outside ? ", outside the project" : ""}?` +
+        (rules ? ` The permission settings ask first: ${rules}.` : "");
+      question = Promise.resolve().then(() => ask(text, { options: CONSENT_OPTIONS, header: "Permission" }));
       pending.set(key, question);
       const settled = () => { if (pending.get(key) === question) pending.delete(key); };
       question.then(settled, settled);
     }
     answer = await question;
   } catch {
-    note(io, `tool ${name}: refused, it names a path outside the project`);
-    return { deny: `${tool} reads only inside the project (${cwd}). Use Read for a file elsewhere.` };
+    note(io, `tool ${name}: refused, ${rules ? `the permission settings ask first (${rules}) and no one answered` : "it names a path outside the project"}`);
+    return { deny: rules
+      ? `${tool} may not ${what(asking)} unless the person allows it (${rules}), and no one answered.`
+      : `${tool} reads only inside the project (${cwd}). Use Read for a file elsewhere.` };
   }
+  const granted = asking.map(({ path, kind }) => ({ path, kind }));
   if (answer === CONSENT_OPTIONS[0]) {
-    note(io, `tool ${name}: ${what(asking)} allowed once`);
-    return { allow: true };
+    note(io, `tool ${name}: allowed once to ${what(asking)}`);
+    return { allow: true, granted };
   }
   if (answer === CONSENT_OPTIONS[1]) {
-    for (const a of asking) allowed.add(a.path);
-    note(io, `tool ${name}: ${what(asking)} allowed for this session`);
-    return { allow: true };
+    for (const entry of granted) if (!covers(allowed, entry)) allowed.push(entry);
+    note(io, `tool ${name}: allowed for this session to ${what(asking)}`);
+    return { allow: true, granted };
   }
   const said = answer && answer !== CONSENT_OPTIONS[2] ? ` They said: ${answer}` : "";
   note(io, `tool ${name}: refused by the user`);
-  return { deny: `The user did not allow ${tool} to read ${what(asking)}.${said}` };
+  return { deny: `The user did not allow ${tool} to ${what(asking)}.${said}` };
 }
