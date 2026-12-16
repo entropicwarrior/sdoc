@@ -44,7 +44,11 @@ function removePreview(key, panel) {
   const set = panels.get(key);
   if (!set) return;
   set.delete(panel);
-  if (!set.size) panels.delete(key);
+  if (!set.size) {
+    panels.delete(key);
+    stylesheetsByKey.delete(key);
+    syncOutsideStyleWatchers();
+  }
 }
 
 // The panels VS Code made for the preview editor, as against the ones
@@ -97,6 +101,52 @@ function previewFileDeleted(uri) {
       if (!editorPanels.has(panel)) panel.dispose();
     }
   }, 500);
+}
+
+// The stylesheets each previewed document read at its last render, by document
+// uri: style and style-append from its @meta and from the sdoc.config.json
+// files above it. A path is kept whether or not the file was there, so creating
+// a missing stylesheet renders the preview again too.
+const stylesheetsByKey = new Map();
+
+// A stylesheet or an sdoc.config.json has changed on disk or been saved: render
+// again the previews that read it. A config can add or drop stylesheets, so a
+// change to one renders every preview. previewFileChanged debounces, so a save
+// in VS Code, which the watcher also sees, renders once.
+function previewStylesChanged(uri) {
+  const changed = uri.fsPath;
+  const isConfig = path.basename(changed) === CONFIG_FILENAME;
+  for (const key of panels.keys()) {
+    const used = stylesheetsByKey.get(key);
+    if (isConfig || (used && used.has(changed))) previewFileChanged(vscode.Uri.parse(key));
+  }
+}
+
+// The workspace watcher sees only the workspace's folders. A stylesheet outside
+// them gets a watcher of its own while some open preview reads it.
+const outsideStyleWatchers = new Map();
+function syncOutsideStyleWatchers() {
+  const wanted = new Set();
+  for (const key of panels.keys()) {
+    for (const file of stylesheetsByKey.get(key) || []) {
+      if (!vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file))) wanted.add(file);
+    }
+  }
+  for (const [file, watcher] of outsideStyleWatchers) {
+    if (!wanted.has(file)) {
+      watcher.dispose();
+      outsideStyleWatchers.delete(file);
+    }
+  }
+  for (const file of wanted) {
+    if (outsideStyleWatchers.has(file)) continue;
+    const watcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(vscode.Uri.file(path.dirname(file)), path.basename(file)));
+    watcher.onDidChange(previewStylesChanged);
+    watcher.onDidCreate(previewStylesChanged);
+    watcher.onDidDelete(previewStylesChanged);
+    outsideStyleWatchers.set(file, watcher);
+  }
 }
 
 let activeServer = null;  // { server, port, rootDir }
@@ -510,7 +560,7 @@ function activate(context) {
       }
 
       if (path.basename(filePath) === CONFIG_FILENAME || filePath.endsWith(".css")) {
-        updateAllPreviews();
+        previewStylesChanged(document.uri);
       }
     })
   );
@@ -527,6 +577,18 @@ function activate(context) {
   fsWatcher.onDidCreate(previewFileChanged);
   fsWatcher.onDidDelete(previewFileDeleted);
   context.subscriptions.push(fsWatcher);
+
+  // Stylesheets and sdoc.config.json, changed on disk by an agent or another
+  // tool: the previews that read them render again, as on a save in VS Code.
+  const styleWatcher = vscode.workspace.createFileSystemWatcher("**/{*.css," + CONFIG_FILENAME + "}");
+  styleWatcher.onDidChange(previewStylesChanged);
+  styleWatcher.onDidCreate(previewStylesChanged);
+  styleWatcher.onDidDelete(previewStylesChanged);
+  context.subscriptions.push(styleWatcher);
+  context.subscriptions.push({ dispose: () => {
+    for (const watcher of outsideStyleWatchers.values()) watcher.dispose();
+    outsideStyleWatchers.clear();
+  } });
 
   // A file renamed in VS Code, or a folder holding it: a preview to the side
   // follows it to its new name, as its source tab does. (The preview editor is
@@ -1223,6 +1285,7 @@ async function buildHtml(document, title, webview) {
   const metaResult = extractMeta(parsed.nodes);
   const config = loadConfigForDocument(document);
   const metaStyles = resolveMetaStyles(metaResult.meta, document.uri.fsPath);
+  recordStylesheets(document.uri.toString(), config, metaStyles);
 
   const docDir = path.dirname(document.uri.fsPath);
   await resolveIncludes(metaResult.nodes, (src) => resolveIncludeSrc(src, docDir));
@@ -1399,20 +1462,33 @@ function resolveMetaStyles(meta, documentPath) {
   const docDir = documentPath ? path.dirname(documentPath) : "";
   const result = {
     styleCss: null,
-    styleAppendCss: null
+    styleAppendCss: null,
+    paths: []
   };
 
   if (meta && meta.stylePath) {
     const stylePath = resolvePath(docDir, meta.stylePath);
+    result.paths.push(stylePath);
     result.styleCss = loadCss(stylePath);
   }
 
   if (meta && meta.styleAppendPath) {
     const styleAppendPath = resolvePath(docDir, meta.styleAppendPath);
+    result.paths.push(styleAppendPath);
     result.styleAppendCss = loadCss(styleAppendPath);
   }
 
   return result;
+}
+
+// Note the stylesheets a previewed document reads, for previewStylesChanged.
+function recordStylesheets(key, config, metaStyles) {
+  if (!panels.has(key)) return;
+  const used = new Set(metaStyles.paths);
+  if (config.style) used.add(config.style);
+  for (const item of config.styleAppend) used.add(item);
+  stylesheetsByKey.set(key, used);
+  syncOutsideStyleWatchers();
 }
 
 function resolvePath(baseDir, target) {
