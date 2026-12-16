@@ -57,14 +57,15 @@ export function indexBudget(size) {
 // and file, the reading signposts and the large-file pointer on a first Read
 // and the editing guide on a first edit. Reset when the conversation is
 // compacted or cleared, since what was shown is then gone from it. With it,
-// what saves work: the lexica/ directories found (dirs, by cwd), found again
-// after a reset; and each knowledge file's parse (parsed, by path, for
-// kb.readDocs), which a reset leaves, as it is keyed by the file's size and
+// what a reset leaves: whether the plugin's tools are registered (tools), so
+// that no text names one that is not there; what each project holds (surveys,
+// by cwd: projectSurvey), looked for once; and each knowledge file's parse
+// (parsed, by path, for kb.readDocs), keyed by the file's size and
 // modification time.
 export function createState() {
   return {
     indexSent: false, readSeen: new Set(), nudged: new Set(), editAcked: new Set(), opening: null, usage: null,
-    dirs: new Map(), parsed: new Map()
+    tools: true, surveys: new Map(), parsed: new Map()
   };
 }
 
@@ -73,13 +74,12 @@ export function resetState(state) {
   state.readSeen.clear();
   state.nudged.clear();
   state.editAcked.clear();
-  state.dirs.clear();
 }
 
 // What the conversation has been shown, as JSON data: register.mjs keeps it
 // in $.state, which outlives a reload of the module, where the module's own
-// variables start over. The caches (dirs, parsed) are left out: they are
-// found again.
+// variables start over. What the module finds again as it starts (tools,
+// surveys, parsed) is left out.
 export function savedState(state) {
   return {
     indexSent: state.indexSent,
@@ -209,6 +209,12 @@ async function readText(io, filePath) {
   } catch {
     return null;
   }
+}
+
+// Whether the plugin's tools can be named: they are registered only in a
+// project that had an .sdoc file when the session started.
+function hasTools(state) {
+  return !state || state.tools;
 }
 
 // --- Files the permission settings keep from being read unasked ---
@@ -464,27 +470,35 @@ async function commonGitDir(io, dir) {
 
 // --- The knowledge index ---
 
-// The project's lexica/ directories. With the conversation's state, found
-// once per conversation (again after a compaction or a /clear), so the index,
-// each brief and each tool call do not walk the project again: a lexica/
-// directory made later is seen in the next conversation. Only an answer that
-// found one is kept, so in a project with none yet, the first one made is
-// seen at once. The walk sees names only, so it is not narrowed by the
-// permission settings: the files under the directories are. It follows links
-// inside the project, and a directory found both through a link and as
-// itself counts once.
+// What the project holds, { dirs, hasSdoc }: its lexica/ directories, wherever
+// they are in it, and whether it has an .sdoc file at all. Both are gates. The
+// index, the briefs and the research agent need a lexica/ directory; the tools
+// are listed for the model with one, kept behind ToolSearch with .sdoc files
+// alone, and not there with neither. With the conversation's state the project
+// is walked once a session, within bounds (kb.surveyProject), and the answer
+// kept whatever it is, through a compaction or a /clear too. The walk sees
+// names only, so it is not narrowed by the permission settings: the files are.
+// It follows links inside the project, and a directory found both through a
+// link and as itself counts once.
 //
-// Known limitation (docs/guide/claude-code-plugin.sdoc @plugin-limits): a lexica/ directory added mid-conversation,
-// in a project that already had one, is not seen until the next conversation.
-export async function knowledgeDirs(io, cwd, state) {
-  const kept = state ? state.dirs.get(cwd) : undefined;
+// Known limitation (docs/guide/claude-code-plugin.sdoc @plugin-limits): a lexica/ directory made in the middle of a
+// session is seen by the next one, and one past the bounds is not found.
+export async function projectSurvey(io, cwd, state) {
+  const kept = state && state.surveys.get(cwd);
   if (kept) return kept;
-  const found = await onePerPlace(io, cwd, await kb.findKnowledgeDirs(cwd, followLinks(io, cwd).io.list));
-  if (state && found.length) state.dirs.set(cwd, found);
-  return found;
+  const { knowledgeDirs: found, hasSdoc, isCut } = await kb.surveyProject(cwd, followLinks(io, cwd).io.list);
+  if (isCut) note(io, `the search for lexica/ stopped at ${kb.SEARCH_DIRS} folders: one further from the project's root may be missed`);
+  const survey = { dirs: await onePerPlace(io, cwd, found), hasSdoc };
+  if (state) state.surveys.set(cwd, survey);
+  return survey;
 }
 
-// The files of dirs, described, as { files, now }: each file's type, title,
+// The project's lexica/ directories (projectSurvey).
+export async function knowledgeDirs(io, cwd, state) {
+  return (await projectSurvey(io, cwd, state)).dirs;
+}
+
+// The files of dirs, described, as { files, now }// The files of dirs, described, as { files, now }: each file's type, title,
 // about and size, and the time git last saw it change (changed, in seconds),
 // where git knows it; now, in seconds, only when git answered. Descriptions
 // come from the cache in io.storage, unless cached is false (the cache holds
@@ -521,8 +535,8 @@ function indexLines(files, cwd, titlesOnly, now) {
 // its whole summary when they fit; else every file with its title instead;
 // and only when even that does not fit, as many files as do, and a count of
 // the rest. state, when given, keeps the directories found (knowledgeDirs).
-export async function knowledgeIndex(io, cwd, { maxChars = indexBudget(), dirs, state } = {}) {
-  dirs = dirs || await knowledgeDirs(io, cwd, state);
+export async function knowledgeIndex(io, cwd, { maxChars = indexBudget(), state } = {}) {
+  const dirs = await knowledgeDirs(io, cwd, state);
   if (!dirs.length) return null;
   const walk = walkIo(io, cwd, dirs);
   const { files, now } = await describedFiles(walk.io, cwd, dirs);
@@ -823,8 +837,10 @@ export async function afterRead(io, state, { filePath, offset, limit, agentId, c
   if (lineCount > LARGE_FILE_LINES && wasWhole && !state.nudged.has(key)) {
     state.nudged.add(key);
     const outline = kb.formatOutline(kb.outlineText(text, filePath), { base: cwd, maxDepth: 1, previews: false });
+    const ways = hasTools(state) ? "mcp__sdoc-lexica__read reads sections by id, and Read with offset/limit a range of lines"
+      : "Read with offset/limit reads a range of lines";
     parts.push(`${shown} has ${lineCount} lines and was read whole. Its outline, below, gives each section's id and lines: ` +
-      `mcp__sdoc-lexica__read reads sections by id, and Read with offset/limit a range of lines, for a fraction of the whole.\n\n${outline}`);
+      `${ways}, for a fraction of the whole.\n\n${outline}`);
     added.push(`its outline (${lineCount} lines read whole)`);
   }
   const first = Math.max(1, Number(offset) || 1);
@@ -987,7 +1003,7 @@ async function realPath(io, path) {
 // files inside the project are followed, as written and through links, and
 // none that may not be read unasked (readBarred).
 // { text, count }, text "" when the guide links to no section.
-export async function linkedSections(io, filePath, guide, cwd) {
+export async function linkedSections(io, filePath, guide, cwd, state) {
   const parts = [];
   const pointers = [];
   const seen = new Set();
@@ -1021,7 +1037,7 @@ export async function linkedSections(io, filePath, guide, cwd) {
       room -= shown.length;
     } else {
       pointers.push(`- ${kb.shownPath(target, cwd)} @${section.id || fragment} (L${section.lineStart}-${section.lineEnd}): ` +
-        "too long to include, so not shown here; mcp__sdoc-lexica__read reads it.");
+        "too long to include, so not shown here; " + (hasTools(state) ? "mcp__sdoc-lexica__read reads it." : "Read with offset and limit reads those lines."));
     }
   }
   const count = parts.length + pointers.length;
@@ -1031,10 +1047,10 @@ export async function linkedSections(io, filePath, guide, cwd) {
 
 // The editing guide of a file, with the sections it links to: { text, what },
 // or null when the file has none.
-async function editingGuideOf(io, filePath, fileText, cwd) {
+async function editingGuideOf(io, filePath, fileText, cwd, state) {
   const guide = kb.guidesText(fileText).editingGuide;
   if (!guide) return null;
-  const linked = await linkedSections(io, filePath, guide, cwd);
+  const linked = await linkedSections(io, filePath, guide, cwd, state);
   return {
     text: `Editing guide:\n${guide}${linked.text ? "\n\n" + linked.text : ""}`,
     what: "its editing guide" + (linked.count ? ` and ${plural(linked.count, "linked section")}` : "")
@@ -1060,7 +1076,7 @@ export async function beforeEdit(io, state, { filePath, agentId, cwd }) {
   const exists = await (async () => io.exists(filePath))().catch(() => false);
   const text = exists ? await readText(io, filePath) : null;
   if (text === null) return { snapshot: [], guide: null };
-  const guide = state.editAcked.has(seenKey(agentId, filePath)) ? null : await editingGuideOf(io, filePath, text, cwd);
+  const guide = state.editAcked.has(seenKey(agentId, filePath)) ? null : await editingGuideOf(io, filePath, text, cwd, state);
   return { snapshot: await findingsOf(io, filePath, text, cwd), guide };
 }
 
@@ -1107,7 +1123,7 @@ export async function afterEdit(io, { filePath, snapshot, cwd, guide = null, sta
       `the change has not been checked against it.\n\n${guide.text}`);
   }
   const change = await findingsChange(io, filePath, text, snapshot, cwd);
-  parts.push(change.added.length ? findingsReport(filePath, change.added, cwd, "The edit") : checkedLine(shown, "edit", change));
+  parts.push(change.added.length ? findingsReport(filePath, change.added, cwd, "The edit") : checkedLine(shown, "edit", change, state));
   note(io, `Edit ${shown}${agentId ? ` (agent ${agentId})` : ""}: checked, ` + changeNote(change) +
     (withGuide ? `; added ${guide.what}, after the edit` : ""));
   return parts.join("\n\n");
@@ -1117,11 +1133,12 @@ export async function afterEdit(io, { filePath, snapshot, cwd, guide = null, sta
 // what the change cleared, and whether any finding is left, which is what the
 // check tool would answer. Without it, a model whose earlier edit was reported
 // broken called check to learn whether the next one had mended it; with the
-// line but not the tool named, it still did.
-function checkedLine(shown, by, { cleared, total }) {
+// line but not the tool named, it still did. Where there is no such tool, the
+// line names none.
+function checkedLine(shown, by, { cleared, total }, state) {
   const fixed = cleared ? `, which cleared ${plural(cleared, "finding")}` : "";
   const left = total ? `no new findings, ${plural(total, "finding")} left`
-    : `${cleared ? "no findings left" : "no findings"}, as mcp__sdoc-lexica__check would answer`;
+    : (cleared ? "no findings left" : "no findings") + (hasTools(state) ? ", as mcp__sdoc-lexica__check would answer" : "");
   return `${shown} checked after the ${by}${fixed}: ${left}.`;
 }
 
@@ -1269,7 +1286,7 @@ export async function afterBash(io, state, { snapshot, agentId, cwd }) {
     const added = [];
     if (!state.editAcked.has(key)) {
       state.editAcked.add(key);
-      const guide = await editingGuideOf(io, filePath, before === null ? after : before, cwd);
+      const guide = await editingGuideOf(io, filePath, before === null ? after : before, cwd, state);
       if (guide) {
         parts.push(`This command changed ${shown}, which has an editing guide that was not shown before the change: ` +
           `the change has not been checked against it.\n\n${guide.text}`);
@@ -1280,7 +1297,7 @@ export async function afterBash(io, state, { snapshot, agentId, cwd }) {
     // compared with that one: what the text had already is not the command's.
     const source = before === null ? [...snapshot.values()].find((s) => s.text !== null && s.text === after) : null;
     const change = await findingsChange(io, filePath, after, source ? source.findings : findings, cwd);
-    parts.push(change.added.length ? findingsReport(filePath, change.added, cwd, "The command") : checkedLine(shown, "command", change));
+    parts.push(change.added.length ? findingsReport(filePath, change.added, cwd, "The command") : checkedLine(shown, "command", change, state));
     added.push(changeNote(change));
     note(io, `Bash changed ${shown}${agentId ? ` (agent ${agentId})` : ""}: ${added.join("; ")}`);
   }

@@ -3,11 +3,15 @@
 // `$`. This file only binds the engine's events to handlers.mjs, which holds
 // the behaviour and is tested under Node.
 //
-//   session.start    registers the tools (mcp__sdoc-lexica__list, outline,
-//                    read, search, guides, check, backlinks) and, where the
-//                    project has lexica/, the research agent
+//   session.start    looks for lexica/ directories and .sdoc files in the
+//                    project, once. With a lexica/, registers the tools
+//                    (mcp__sdoc-lexica__list, outline, read, search, guides,
+//                    check, backlinks) and the research agent
 //                    (sdoc-lexica:research: answers from the knowledge, with
-//                    citations, read-only)
+//                    citations, read-only). With .sdoc files alone, the tools,
+//                    behind ToolSearch. With neither, nothing. Without a lexica/
+//                    the next three hooks return at once; those on .sdoc files
+//                    work in every project
 //   agent.spawn      appends a short index to a new subagent's prompt; not to
 //                    a fork, a resumed agent or a workflow agent
 //   tool.call any    for a subagent the spawn hook did not see (the engine
@@ -60,7 +64,7 @@ import {
   lostOpeningIn,
   openingKnown,
   openingMayHaveChanged,
-  knowledgeDirs,
+  projectSurvey,
   indexForPrompt,
   afterRead,
   beforeEdit,
@@ -236,9 +240,12 @@ export const register = (on, options = {}) => {
   const state = createState();
   // Full tool name (mcp__<plugin>__<name>) → short name, as registered.
   const tools = new Map();
-  // hasKnowledge is set at session.start, below; briefed holds the agents
-  // dealt with, by the spawn hook (briefed or not) or by the fallback.
-  const subagents = { hasKnowledge: false, briefed: new Set() };
+  // Whether the project has lexica/, the gate to all that serves it; set at
+  // session.start, below.
+  let hasKnowledge = false;
+  // The agents dealt with, by the spawn hook (briefed or not) or by the
+  // fallback.
+  const subagents = { briefed: new Set() };
   // What the person let the tools read for this session, [{ path, kind }], and
   // the questions still open, so calls racing for the same paths ask once.
   const allowed = [];
@@ -251,27 +258,32 @@ export const register = (on, options = {}) => {
   // (prompt.submit sees that): a reload finds what $.state kept.
   on("session.start", async ($, e, next) => {
     const started = await next(e);
-    await restored($, held);
-    // The tools sit in the model's list where the project has lexica/, and
-    // behind ToolSearch elsewhere, where they cost nothing until wanted.
-    const hasKnowledge = (await knowledgeDirs(ioOf($), await projectOf($), state)).length > 0;
+    const { dirs, hasSdoc } = await projectSurvey(ioOf($), await projectOf($), state);
+    hasKnowledge = dirs.length > 0;
+    state.tools = hasSdoc;
+    if (!hasSdoc) {
+      note($, "no .sdoc file in this project: no tools, research agent, index or briefs");
+      return started;
+    }
+    // The tools sit in the model's list where the project has lexica/. With
+    // .sdoc files elsewhere only, they are behind ToolSearch: their names alone
+    // are listed, until one is wanted.
     for (const spec of TOOLS) {
       const { tool } = await $.tool.register({ ...spec, isDeferred: !hasKnowledge });
       tools.set(tool, spec.name);
     }
-    note($, `${tools.size} tools registered, ${hasKnowledge
-      ? "listed for the model (this project has lexica/)"
-      : "behind tool search (no lexica/ here)"}`);
-    subagents.hasKnowledge = hasKnowledge;
-    // The research agent answers from lexica/, so only a project with one
-    // has it. Its tools are the plugin's, as registered, and readers.
-    if (hasKnowledge) {
-      try {
-        const { agent } = await $.agent.register(researchAgentSpec([...tools.keys()]));
-        note($, `research agent registered as ${agent}`);
-      } catch (err) {
-        note($, `research agent not registered: ${(err && err.message) || err}`);
-      }
+    if (!hasKnowledge) {
+      note($, `${tools.size} tools registered, behind tool search: .sdoc files but no lexica/ here, so no research agent, index or briefs`);
+      return started;
+    }
+    note($, `${tools.size} tools registered, listed for the model: this project has lexica/`);
+    await restored($, held);
+    // Its tools are the plugin's, as registered, and readers.
+    try {
+      const { agent } = await $.agent.register(researchAgentSpec([...tools.keys()]));
+      note($, `research agent registered as ${agent}`);
+    } catch (err) {
+      note($, `research agent not registered: ${(err && err.message) || err}`);
     }
     return started;
   });
@@ -283,6 +295,7 @@ export const register = (on, options = {}) => {
   // kept, so the fallback below leaves it alone. A failure never blocks a
   // spawn: the catch lets it start as it was asked.
   on("agent.spawn", async ($, e, next) => {
+    if (!hasKnowledge) return next(e);
     await restored($, held);
     const seen = async (started) => {
       if (started && started.agentId) {
@@ -291,7 +304,6 @@ export const register = (on, options = {}) => {
       }
       return started;
     };
-    if (!subagents.hasKnowledge) return seen(await next(e));
     const who = `subagent ${e.subagentType || "(no type)"}`;
     if (!shouldBrief(e)) {
       note($, `${who}: not briefed (${e.fork ? "a fork, it has the conversation" : e.resume ? "resumed, it has its own" : "a workflow agent"})`);
@@ -312,7 +324,7 @@ export const register = (on, options = {}) => {
   // so it is briefed (about 750 tokens) though it has the conversation.
   // Telling it apart would mean reading its conversation, which can cost more.
   on("tool.call", async ($, e, next) => {
-    if (!subagents.hasKnowledge || !e.agentId ||
+    if (!hasKnowledge || !e.agentId ||
         subagents.briefed.has(e.agentId) || e.tool === "AskUserQuestion") return next(e);
     await restored($, held);
     const result = await next(e);
@@ -334,7 +346,13 @@ export const register = (on, options = {}) => {
   // the conversation's opening message tells instead.
   // Each $ call through a promise, so one that throws rather than rejects is
   // caught too and the index still goes.
+  //
+  // Known limitation (docs/guide/claude-code-plugin.sdoc @plugin-limits): the
+  // .sdoc hooks go by what was shown too, so in a project without lexica/,
+  // where this returns at once, a guide shown before a compaction is not shown
+  // again after it.
   on("prompt.submit", async ($, e, next) => {
+    if (!hasKnowledge) return next(e);
     await restored($, held);
     const usage = await Promise.resolve().then(() => $.session.usage()).catch(() => undefined);
     const [why, figures] = openingMayHaveChanged(state, usage);

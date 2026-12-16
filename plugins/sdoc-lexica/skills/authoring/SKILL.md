@@ -1,7 +1,7 @@
 ---
 name: authoring
-description: "Reads, writes and edits SDOC (.sdoc) files correctly: the syntax, the mistakes that break parsing, the signposts (@about, reading and editing guides), and reading a large file by section with the plugin's tools rather than whole."
-when_to_use: "Use when creating, changing or reviewing a .sdoc file, reading a large one without loading it whole, fixing a parse error or broken reference reported after an edit, when an edit comes back with the file's editing guide, or before renaming or moving a section other files link to. Examples: 'create a new .sdoc file', 'add a section to the spec', 'fix this sdoc parse error', 'how do I write a table in SDOC'."
+description: "Reads, writes and edits SDOC (.sdoc) files correctly: the syntax, the mistakes that break a file, and its signposts (@about, reading and editing guides), and reading a large file by section with the plugin's tools rather than whole."
+when_to_use: "Use when creating, changing or reviewing a .sdoc file, fixing a finding reported after an edit, checking an edit against the editing guide its result carried, or before renaming or moving a section other files link to."
 paths: ["**/*.sdoc"]
 ---
 
@@ -12,6 +12,8 @@ SDOC is plain-text documentation with explicit brace scoping. Structure comes on
 ## Reading a file
 
 To edit a file of up to 300 lines, Read it whole: Edit needs a Read, and such a file costs little more whole. Otherwise read progressively; a knowledge file can run to thousands of lines.
+
+In a project without a `lexica/` directory, the `mcp__sdoc-lexica__*` tools below are listed by name only: load the ones you need with ToolSearch, and tell `list`, `search` and `backlinks` where to look with `paths`. In one that had no `.sdoc` file when the session started they are not there, and Read does: a file of over 300 lines read whole comes with its outline, whose line ranges `offset` and `limit` take.
 
 1. `mcp__sdoc-lexica__outline` with the file: every section's `@id`, title and line range. `file_paths` outlines several at once; on a large file, `depth: 1` keeps to the top-level sections and `previews: false` drops the first words.
 2. `mcp__sdoc-lexica__read` with the ids you need: the source of just those sections, with line numbers.

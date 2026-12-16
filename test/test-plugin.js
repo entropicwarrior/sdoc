@@ -339,25 +339,75 @@ async function main() {
     "/p/src/main.js": "x"
   });
 
-  await test("findKnowledgeDirs finds nested lexica/ dirs and skips node_modules and dot dirs", async () => {
-    assertEqual(await kb.findKnowledgeDirs("/p", tree.list), ["/p/app/lexica", "/p/lexica"]);
+  const knowledgeDirsIn = async (root, list, options) => (await kb.surveyProject(root, list, options)).knowledgeDirs;
+
+  await test("surveyProject finds nested lexica/ dirs and skips node_modules and dot dirs", async () => {
+    assertEqual(await knowledgeDirsIn("/p", tree.list), ["/p/app/lexica", "/p/lexica"]);
   });
 
   await test("a lexica/ directory with no .sdoc file in it is not a knowledge tree", async () => {
     const io = memoryIo({ "/r/skills/lexica/SKILL.md": "x", "/r/docs/lexica/deep/a.sdoc": PLAIN });
-    assertEqual(await kb.findKnowledgeDirs("/r", io.list), ["/r/docs/lexica"]);
+    assertEqual(await knowledgeDirsIn("/r", io.list), ["/r/docs/lexica"]);
   });
 
-  await test("findKnowledgeDirs stops after maxDirs listings", async () => {
-    assertEqual(await kb.findKnowledgeDirs("/p", tree.list, { maxDirs: 1 }), ["/p/lexica"]);
+  await test("surveyProject stops after maxDirs listings", async () => {
+    assertEqual(await knowledgeDirsIn("/p", tree.list, { maxDirs: 1 }), ["/p/lexica"]);
   });
 
   await test("findSdocFiles walks subdirectories and keeps only .sdoc files", async () => {
     assertEqual(await kb.findSdocFiles("/p/lexica", tree.list), ["/p/lexica/a.sdoc", "/p/lexica/sub/b.sdoc"]);
   });
 
-  await test("findKnowledgeDirs finds this repository's lexica/ on disk", async () => {
-    assertEqual(await kb.findKnowledgeDirs(ROOT, nodeIo.list), [path.join(ROOT, "lexica")]);
+  await test("surveyProject lists many directories at once, each one once, and finds what one at a time would", async () => {
+    const files = { "/w/a/b/lexica/x.sdoc": PLAIN, "/w/z/lexica/y.sdoc": PLAIN };
+    for (let i = 0; i < 100; i++) files[`/w/m${i}/src/f.js`] = "x";
+    const io = memoryIo(files);
+    const listed = [];
+    let open = 0;
+    let most = 0;
+    const list = async (dir) => {
+      listed.push(dir);
+      most = Math.max(most, ++open);
+      await new Promise((resolve) => setImmediate(resolve));
+      open--;
+      return io.list(dir);
+    };
+    assertEqual(await knowledgeDirsIn("/w", list), ["/w/a/b/lexica", "/w/z/lexica"]);
+    assertEqual(listed.length, new Set(listed).size);
+    assert(most > 1 && most <= 32, "at once: " + most);
+    listed.length = 0;
+    await knowledgeDirsIn("/w", list, { maxDirs: 50 });
+    assertEqual(listed.length, 50, "no more than maxDirs");
+  });
+
+  await test("the search for lexica/ is bounded: five levels down, so many folders, and so many inside a lexica/ with no .sdoc file", async () => {
+    const counted = (files) => { const io = memoryIo(files); const listed = []; return { listed, list: (dir) => { listed.push(dir); return io.list(dir); } }; };
+    const deep = counted({ "/d/1/2/3/4/5/lexica/in.sdoc": PLAIN, "/d/1/2/3/4/5/6/lexica/out.sdoc": PLAIN });
+    assertEqual(await knowledgeDirsIn("/d", deep.list), ["/d/1/2/3/4/5/lexica"]);
+    const fake = {};
+    for (let i = 0; i < 300; i++) fake[`/f/lexica/pkg${i}/sub/a.py`] = "x";
+    const inside = counted(fake);
+    assertEqual(await knowledgeDirsIn("/f", inside.list), []);
+    assertEqual(inside.listed.length, 1 + 50, "the root, and 50 folders of a package that only shares the name");
+    const wide = { "/w/lexica/a.sdoc": PLAIN };
+    for (let i = 0; i < 2500; i++) wide[`/w/m${i}/f.js`] = "x";
+    const vast = counted(wide);
+    const { io, lines } = withLog({ ...memoryIo(wide), list: vast.list });
+    assertEqual(await handlers.knowledgeDirs(io, "/w"), ["/w/lexica"], "the nearest the root is found whatever the size");
+    assertEqual(vast.listed.length, 2000 + 1, "2,000 folders, and the lexica/ looked into");
+    assertEqual(lines, ["the search for lexica/ stopped at 2000 folders: one further from the project's root may be missed"]);
+    assertEqual((await kb.surveyProject("/p", tree.list)).isCut, false, "nothing left out, nothing said");
+    assertEqual((await kb.surveyProject("/w", vast.list, { maxDepth: 0 })).isCut, false, "a level not asked for is not left out");
+  });
+
+  await test("surveyProject says whether the project has an .sdoc file at all, a lexica/ or not, and not for one in a skipped folder", async () => {
+    const has = async (...paths) => (await kb.surveyProject("/h", memoryIo(Object.fromEntries(["/h/a.js", ...paths].map((p) => [p, PLAIN]))).list)).hasSdoc;
+    assertEqual([await has(), await has("/h/docs/guide.sdoc"), await has("/h/x.SDOC"), await has("/h/lexica/deep/a.sdoc")], [false, true, true, true]);
+    assertEqual([await has("/h/node_modules/p/a.sdoc"), await has("/h/.cache/a.sdoc"), await has("/h/lexica/a.py")], [false, false, false]);
+  });
+
+  await test("surveyProject finds this repository's lexica/ on disk", async () => {
+    assertEqual(await knowledgeDirsIn(ROOT, nodeIo.list), [path.join(ROOT, "lexica")]);
   });
 
   await test("listFiles describes each file by type, title, about and size", async () => {
@@ -980,26 +1030,20 @@ async function main() {
     assertEqual(files.counts.reads, 3, "an entry from before builds were kept is passed over too");
   });
 
-  await test("with the conversation's state, lexica/ is found once, again after a reset, and an empty answer is not kept", async () => {
-    let lists = 0;
-    const files = memoryIo({ "/p/lexica/a.sdoc": GUIDED, "/p/src/x.go": "x" });
-    const io = { ...files, list: async (d) => { lists++; return files.list(d); } };
-    const state = handlers.createState();
-    assertEqual(await handlers.knowledgeDirs(io, "/p", state), ["/p/lexica"]);
-    const walked = lists;
-    await handlers.runTool(io, "search", { query: "hello" }, { cwd: "/p", state });
-    await handlers.subagentBriefing(io, "/p", { state });
-    await handlers.knowledgeDirs(io, "/p", state);
-    assert(lists < walked * 3, `the project is not walked again: ${walked} listings, then ${lists}`);
-    handlers.resetState(state);
-    const before = lists;
-    await handlers.knowledgeDirs(io, "/p", state);
-    assert(lists > before, "a reset walks again");
-    const none = memoryIo({ "/q/src/x.go": "x" });
-    const empty = handlers.createState();
-    assertEqual(await handlers.knowledgeDirs(none, "/q", empty), []);
-    none.write("/q/lexica/new.sdoc", PLAIN);
-    assertEqual(await handlers.knowledgeDirs(none, "/q", empty), ["/q/lexica"], "the first lexica/ made is seen at once");
+  await test("with the conversation's state, the project is walked once for lexica/, whichever the answer, and a reset keeps it", async () => {
+    for (const [files, found] of [[{ "/p/app/lexica/a.sdoc": GUIDED, "/p/src/x.go": "x" }, ["/p/app/lexica"]], [{ "/p/src/x.go": "x" }, []]]) {
+      const memory = memoryIo(files);
+      let rootLists = 0;
+      const io = { ...memory, list: async (d) => { if (d === "/p") rootLists++; return memory.list(d); } };
+      const state = handlers.createState();
+      assertEqual(await handlers.knowledgeDirs(io, "/p", state), found);
+      await handlers.runTool(io, "search", { query: "hello" }, { cwd: "/p", state });
+      await handlers.subagentBriefing(io, "/p", { state });
+      handlers.resetState(state);
+      memory.write("/p/lexica/new.sdoc", PLAIN);
+      assertEqual(await handlers.knowledgeDirs(io, "/p", state), found, "a lexica/ made since is the next session's");
+      assertEqual(rootLists, 1);
+    }
   });
 
   await test("search and backlinks read and parse a file again only when its size or time changes, and answer the same", async () => {
@@ -1284,6 +1328,17 @@ async function main() {
     assert(deny.includes("lexica/skills/rules.sdoc L") && deny.includes("Purpose holds the role only."), deny);
     assert(deny.includes("Keep it local."), "a section of the file itself");
     assert(!deny.includes("example.com/a.sdoc L"), "a web link is not followed");
+  });
+
+  await test("where the plugin's tools are not registered, what the .sdoc hooks add names none of them", async () => {
+    const io = memoryIo({ "/q/big.sdoc": bigDoc(40), "/q/x.sdoc": linking("See [long](rules.sdoc#long)."), "/q/rules.sdoc": RULES });
+    const state = handlers.createState();
+    state.tools = false;
+    const nudge = await handlers.afterRead(io, state, { filePath: "/q/big.sdoc", cwd: "/q" });
+    assert(nudge.includes("Read with offset/limit reads a range of lines"), nudge.slice(0, 300));
+    const edit = await edited(io, state, { filePath: "/q/x.sdoc", cwd: "/q" });
+    assert(edit.includes("Read with offset and limit reads those lines.") && edit.endsWith("x.sdoc checked after the edit: no findings."), edit);
+    assert(!(nudge + edit).includes("mcp__"), nudge + edit);
   });
 
   await test("a linked section too long to include is named with its range, never cut", async () => {
@@ -1592,7 +1647,7 @@ async function main() {
     assert(/on\("agent\.spawn", async/.test(source), "agent.spawn");
     assert(/next\(brief \? \{ \.\.\.e, prompt: e\.prompt \+ "\\n\\n" \+ brief \} : e\)/.test(source), "the brief goes after the prompt");
     assert(/subagents\.briefed\.add\(started\.agentId\)/.test(source), "the spawn hook keeps each agent it started");
-    assert(/on\("tool\.call", async \(\$, e, next\) => \{\n\s+if \(!subagents\.hasKnowledge \|\| !e\.agentId \|\|\n\s+subagents\.briefed\.has\(e\.agentId\)/.test(source),
+    assert(/on\("tool\.call", async \(\$, e, next\) => \{\n\s+if \(!hasKnowledge \|\| !e\.agentId \|\|\n\s+subagents\.briefed\.has\(e\.agentId\)/.test(source),
       "the fallback passes over an agent the spawn hook saw, and only that one");
     assert(!/spawnHookRan/.test(source), "no flag stands the fallback down for the whole session");
     assert(/\$\.agent\.register\(researchAgentSpec\(\[\.\.\.tools\.keys\(\)\]\)\)/.test(source), "the research agent, with the tools as registered");
@@ -1671,7 +1726,7 @@ async function main() {
     const reloaded = handlers.createState();
     handlers.restoreState(reloaded, saved);
     assertEqual(handlers.savedState(reloaded), handlers.savedState(state));
-    assertEqual(reloaded.dirs.size + reloaded.parsed.size, 0, "the caches are found again");
+    assertEqual(reloaded.surveys.size + reloaded.parsed.size, 0, "the caches are found again");
     assertEqual(await handlers.indexForPrompt(io, reloaded, "/p"), null, "the index is not sent twice");
     assertEqual(await handlers.afterRead(io, reloaded, { filePath: "/p/lexica/a.sdoc", cwd: "/p" }), null, "nor the reading guide");
     const blank = handlers.createState();
@@ -2394,6 +2449,56 @@ async function main() {
     await engine.raise("session.start", {});
     return engine;
   };
+
+  await test("no .sdoc file in the project: one walk at session start, then no tool, agent, index, brief or state", async () => {
+    const engine = await started({ "/p/src/x.go": "x", "/p/app/lexica/__init__.py": "x" });
+    assertEqual(engine.calls.filter((c) => c.startsWith("fs.list")).sort(), ["fs.list /p", "fs.list /p/app", "fs.list /p/app/lexica", "fs.list /p/src"], "each folder once");
+    assertEqual(engine.calls.filter((c) => /register|state/.test(c)), []);
+    engine.calls.length = 0;
+    const prompt = { text: "hi" };
+    assertEqual(await engine.raise("prompt.submit", prompt, async (e) => e), prompt);
+    assertEqual(await engine.raise("agent.spawn", { prompt: "look" }, async (e) => ({ agentId: "a1", prompt: e.prompt })), { agentId: "a1", prompt: "look" });
+    assertEqual(await engine.raise("tool.call", { tool: "Grep", agentId: "a2" }, async () => ({ result: "r" })), { result: "r" });
+    assertEqual(engine.calls, [], "the three hooks return at once");
+  });
+
+  await test(".sdoc files but no lexica/: the tools wait behind ToolSearch and answer; no agent, index or brief", async () => {
+    const engine = await started({ "/p/docs/a.sdoc": GUIDED, "/p/src/x.go": "x" });
+    assertEqual(engine.tools.map((t) => [t.name, t.isDeferred]), handlers.TOOLS.map((t) => [t.name, true]));
+    assert(!engine.calls.includes("agent.register"));
+    assert(!(await engine.raise("prompt.submit", { text: "hi" }, async (e) => e)).context, "no index");
+    assertEqual((await engine.raise("agent.spawn", { prompt: "look" }, async (e) => ({ agentId: "a1", prompt: e.prompt }))).prompt, "look", "no brief");
+    const call = (name, input) => engine.raise("tool.call", { tool: OWN + name, ...input });
+    assert((await call("outline", { file_path: "docs/a.sdoc" })).result.includes("@intro Intro"));
+    assert((await call("search", { query: "brace" })).deny.includes("Pass paths"), "no lexica/ to look in: it says to name a place");
+    assert((await call("search", { query: "brace", paths: ["docs"] })).result.includes("docs/a.sdoc"));
+  });
+
+  await test("an .sdoc file made in a project that had none gets its guides and its check, with no tool named", async () => {
+    const files = memoryIo({ "/p/src/x.go": "x" });
+    const engine = fakeEngine(register, files);
+    await engine.raise("session.start", {});
+    files.write("/p/docs/a.sdoc", GUIDED);
+    const read = await engine.raise("tool.call", { tool: "Read", file_path: "/p/docs/a.sdoc" }, async () => ({ result: "…" }));
+    assert(read.context && read.context[0].includes("Reading guide:"), JSON.stringify(read));
+    const edit = await engine.raise("tool.call", { tool: "Edit", file_path: "/p/docs/a.sdoc" }, async () => ({ result: "ok" }));
+    assert(edit.context[0].includes("docs/a.sdoc checked after the edit") && !JSON.stringify([read, edit]).includes("mcp__"), JSON.stringify(edit));
+  });
+
+  await test("with lexica/, at the root or further down: the tools and the agent, the index once, a brief, and no second walk", async () => {
+    for (const files of [WITH, { "/p/app/lexica/a.sdoc": GUIDED, "/p/src/x.go": "x" }]) {
+      const engine = await started(files);
+      assertEqual(engine.tools.map((t) => [t.name, t.isDeferred]), handlers.TOOLS.map((t) => [t.name, false]));
+      assert(engine.calls.includes("agent.register"));
+      engine.calls.length = 0;
+      const first = await engine.raise("prompt.submit", { text: "hi" }, async (e) => e);
+      assert(/lexica\/a\.sdoc \[doc\]/.test(first.context[0]), JSON.stringify(first));
+      assert(!(await engine.raise("prompt.submit", { text: "more" }, async (e) => e)).context, "once");
+      assert((await engine.raise("agent.spawn", { prompt: "look" }, async (e) => ({ agentId: "a1", prompt: e.prompt }))).prompt.includes(handlers.SUBAGENT_LEAD));
+      assert(!engine.calls.includes("fs.list /p"), "the project is not walked again");
+      assertEqual([engine.state().indexSent, engine.state().briefed], [true, ["a1"]]);
+    }
+  });
 
   await test("a rule that asks about a path: out of the index, asked about when a call names it, and answered once allowed", async () => {
     const ask = { decision: "ask", rule: "Read(./lexica/private/**)" };

@@ -121,39 +121,83 @@ function walkable(entry) {
   return entry.kind === "dir" && !entry.name.startsWith(".") && !SKIP_DIRS.has(entry.name);
 }
 
-// True when dir holds an .sdoc file at any depth; stops at the first.
+// How many directories a walk lists at once. Waiting on one after the other is
+// most of what a walk costs; more at once than this gains nothing.
+const LISTED_AT_ONCE = 32;
+
+// The entries of each of dirs, in their order.
+async function entriesOfAll(list, dirs) {
+  const all = new Array(dirs.length);
+  let next = 0;
+  async function worker() {
+    while (next < dirs.length) {
+      const i = next++;
+      all[i] = await entriesOf(list, dirs[i]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(LISTED_AT_ONCE, dirs.length) }, worker));
+  return all;
+}
+
+// The bounds of the survey of a project, so that none, however vast, stalls the
+// start of a session: how many levels below the root it goes, how many
+// directories it lists, and how many it lists inside one called lexica/ to see
+// whether it holds knowledge.
+const SEARCH_DEPTH = 5;
+const SEARCH_DIRS = 2000;
+const SEARCH_DIRS_INSIDE = 50;
+
+// True when dir holds an .sdoc file, as far as SEARCH_DIRS_INSIDE directories
+// tell, the nearest first.
 async function holdsSdocFile(dir, list) {
-  for (const entry of await entriesOf(list, dir)) {
-    if (entry.kind === "file" && isSdocFile(entry.name)) return true;
-    if (walkable(entry) && await holdsSdocFile(joinPath(dir, entry.name), list)) return true;
+  let level = [dir];
+  let left = SEARCH_DIRS_INSIDE;
+  while (level.length && left > 0) {
+    const dirs = level.slice(0, left);
+    left -= dirs.length;
+    const next = [];
+    for (const [i, entries] of (await entriesOfAll(list, dirs)).entries()) {
+      for (const entry of entries) {
+        if (entry.kind === "file" && isSdocFile(entry.name)) return true;
+        if (walkable(entry)) next.push(joinPath(dirs[i], entry.name));
+      }
+    }
+    level = next;
   }
   return false;
 }
 
-// Every lexica/ directory under root that holds knowledge, sorted. One with no
-// .sdoc file in it is passed over: a folder that only shares the name (a
-// skill called lexica, say) is not a knowledge tree. A lexica/ directory's
-// own subdirectories are part of it, so the walk does not look inside one for
-// another. The walk goes breadth first and stops after maxDirs directories,
-// so a vast tree costs a bounded number of listings, not a stalled session.
-async function findKnowledgeDirs(root, list, { maxDepth = 5, maxDirs = 2000 } = {}) {
+// What a project holds for a reader of SDOC: { knowledgeDirs, hasSdoc, isCut }.
+// knowledgeDirs is every lexica/ directory under root that holds knowledge,
+// sorted. One with no .sdoc file in it is passed over: a folder that only
+// shares the name (a skill called lexica, say) is not a knowledge tree. A
+// lexica/ directory's own subdirectories are part of it, so the walk does not
+// look inside one for another. hasSdoc is whether there is an .sdoc file at all,
+// in one of them or anywhere else the walk went. The walk goes breadth first, a
+// level at a time, so what maxDirs leaves out is what lies furthest from the
+// root; isCut says whether it left something out.
+async function surveyProject(root, list, { maxDepth = SEARCH_DEPTH, maxDirs = SEARCH_DIRS } = {}) {
   const found = [];
+  let hasSdoc = false;
+  let isCut = false;
   let level = [normalizePath(root)];
-  let visited = 0;
-  for (let depth = 0; depth <= maxDepth && level.length; depth++) {
+  let left = maxDirs;
+  for (let depth = 0; depth <= maxDepth && level.length && left > 0; depth++) {
+    const dirs = level.slice(0, left);
+    left -= dirs.length;
     const next = [];
-    for (const dir of level) {
-      if (++visited > maxDirs) return found.sort();
-      for (const entry of await entriesOf(list, dir)) {
-        if (!walkable(entry)) continue;
-        const full = joinPath(dir, entry.name);
-        if (entry.name !== KNOWLEDGE_DIR_NAME) next.push(full);
-        else if (await holdsSdocFile(full, list)) found.push(full);
+    (await entriesOfAll(list, dirs)).forEach((entries, i) => {
+      for (const entry of entries) {
+        if (walkable(entry)) (entry.name === KNOWLEDGE_DIR_NAME ? found : next).push(joinPath(dirs[i], entry.name));
+        else if (entry.kind === "file" && isSdocFile(entry.name)) hasSdoc = true;
       }
-    }
+    });
+    isCut = dirs.length < level.length || (next.length > 0 && !left && depth < maxDepth);
     level = next.sort();
   }
-  return found.sort();
+  const held = await Promise.all(found.map((dir) => holdsSdocFile(dir, list)));
+  const knowledgeDirs = found.filter((_, i) => held[i]).sort();
+  return { knowledgeDirs, hasSdoc: hasSdoc || knowledgeDirs.length > 0, isCut };
 }
 
 // Every .sdoc file under dir, sorted by path.
@@ -1000,6 +1044,7 @@ function formatFindings(filePath, findings, { base } = {}) {
 
 module.exports = {
   KNOWLEDGE_DIR_NAME,
+  SEARCH_DIRS,
   isAbsolutePath,
   normalizePath,
   joinPath,
@@ -1008,7 +1053,7 @@ module.exports = {
   isInside,
   shownPath,
   isSdocFile,
-  findKnowledgeDirs,
+  surveyProject,
   findSdocFiles,
   describeText,
   outlineText,

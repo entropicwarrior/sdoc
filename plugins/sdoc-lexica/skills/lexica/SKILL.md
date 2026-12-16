@@ -1,7 +1,7 @@
 ---
 name: lexica
-description: "Finds, reads and maintains a project's knowledge in lexica/ directories (SDOC files of specs, requirements, architecture, implementation status and how-to skills), loading it by section through the plugin's tools or the sdoc-lexica:research agent rather than reading files whole."
-when_to_use: "Use when the conversation carries the plugin's index of the project's lexica/ files, which comes with the first prompt in every project that has a lexica/ directory (so with no index there is none to look for): to look up the project's conventions, requirements or design decisions, and when finishing a task its knowledge should record (implementation status, a changed spec or decision). Examples: 'what does the spec say about X', 'check the requirements before changing Y', 'update the impl status', 'record this decision'."
+description: "Finds, reads and maintains the project knowledge listed in the sdoc-lexica plugin's index (specs, requirements, decisions, implementation status, how-to skills), a section at a time."
+when_to_use: "Use only when the conversation carries that index: to look up a convention, a requirement or a decision, or to record what a finished task changed."
 ---
 
 # Working with a Lexica knowledge tree

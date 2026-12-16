@@ -14,6 +14,7 @@
         {[table]
             Sections | Note
             @what-it-does, @plugin-permissions, @plugin-limits, @install | Installing it for yourself
+            @turn-off | Working without it, everywhere or in one project
             @team-rollout, @updates | Rolling it out to a team
             @plugin-goals, @plugin-limits, @plugin-development | Changing the plugin
             @plugin-other-agents | Using SDOC knowledge from an agent other than Claude Code's
@@ -39,13 +40,24 @@
     {
         The plugin teaches the agent to read, write and navigate SDOC files and Lexica knowledge trees, the `lexica/` directories a project keeps its knowledge in. It loads knowledge a section at a time instead of a file at a time. It also puts each file's signposts (its about summary, reading guide, related resources and editing guide) in front of the agent at the moment they apply.
 
+        **What a project holds decides how much of the plugin it gets.** The plugin looks once, when the session starts: at the project's root and up to five levels down, in 2,000 folders at most, leaving out dependencies and build output.
+
+        {[table]
+            The project has | Tools | Index, subagents' brief, research agent | Guides and checks on `.sdoc` files
+            a `lexica/` directory | Loaded with every conversation | Yes | Yes
+            `.sdoc` files, but no `lexica/` | On demand: the agent sees their names, and loads one through tool search | No | Yes
+            neither | None | No | For an `.sdoc` file made since
+        }
+
+        In a project with neither, the plugin adds only what the two skills' descriptions take in the agent's list, about 250 tokens a request. The tools' names add about 180 in one with `.sdoc` files.
+
         It runs inside Claude Code as a **mod**: a hooks module Claude Code executes in its own runtime. No Node.js, Python or other runtime is needed on the machine.
 
         # Skills @plugin-skills
         {
             {[table]
                 Skill | What it covers
-                `/sdoc-lexica:authoring` | The syntax, the mistakes that break a file, signposts, and reading a large file by section. The full authoring guide ships with it, to be read by section. The agent loads it on its own only once the conversation involves an `.sdoc` file (the skill's `paths`).
+                `/sdoc-lexica:authoring` | The syntax, the mistakes that break a file, signposts, and reading a large file by section. The full authoring guide ships with it, to be read by section.
                 `/sdoc-lexica:lexica` | Finding knowledge in `lexica/` directories, keeping it current (impl-status, specs, conventions), starting a new knowledge file, and handing questions to the research agent (@plugin-research-agent).
             }
 
@@ -54,7 +66,7 @@
 
         # Tools @plugin-tools
         {
-            Read-only tools the agent calls directly. In a project with a `lexica/` directory they are loaded with every conversation. Elsewhere they are deferred: only their names are listed, until the agent loads one through tool search. Each path a call names gets the permission check a Read of it would get: inside the project they run with no prompt unless a rule asks for one, a deny rule holds, and a path elsewhere is asked about (@plugin-permissions).
+            Read-only tools the agent calls directly. They are loaded with every conversation in a project with a `lexica/` directory, there on demand in one with other `.sdoc` files, and not there in one with none (@what-it-does). Each path a call names gets the permission check a Read of it would get: inside the project they run with no prompt unless a rule asks for one, a deny rule holds, and a path elsewhere is asked about (@plugin-permissions).
 
             A lookup goes from `search` or `list`, which find the file, to `outline`, which shows its sections, to `read`, which loads the ones needed. This guide calls each tool by its short name; its full name, which permission rules and the session use, starts with `mcp__sdoc-lexica__` (`mcp__sdoc-lexica__list`). A path is absolute or relative to the project. `paths` takes directories or `.sdoc` files, and without it a tool looks in every `lexica/` directory. Every call sees the files as they are then: a file parsed earlier in the conversation is parsed again once its size or modification time changes.
 
@@ -260,9 +272,9 @@ lexica/requirements.sdoc:147 @r5 — Supports: @r5, @r6
 
         # Hooks @plugin-hooks
         {
-            Hooks add text to what the agent receives at set moments: to a prompt, to a subagent's task, or to a tool's result. The agent reads it; the session does not show it, except as one line each with the `verbose` option (@plugin-verbose). In a project with no `.sdoc` files the hooks add nothing.
+            Hooks add text to what the agent receives at set moments: to a prompt, to a subagent's task, or to a tool's result. The agent reads it; the session does not show it, except as one line each with the `verbose` option (@plugin-verbose). In a project with no `.sdoc` files the hooks add nothing. The index and the brief also need a `lexica/` directory in the project; the others work on any `.sdoc` file.
 
-            Each thing is added once: the index once per conversation, and a file's guides and outline once per file and agent, a subagent counting as an agent of its own. After a `/clear` or a compaction they are added again from the next prompt, since the agent no longer has them. A compaction partway through a turn can go unseen (@plugin-limits).
+            Each thing is added once: the index once per conversation, and a file's guides and outline once per file and agent, a subagent counting as an agent of its own. After a `/clear` or a compaction they are added again from the next prompt, since the agent no longer has them; in a project without `lexica/`, after a `/clear` only (@plugin-limits). A compaction partway through a turn can go unseen (@plugin-limits).
 
             # At the Start of a Conversation @hook-index
             {
@@ -436,10 +448,12 @@ tail -f ~/sdoc-debug.log | grep --line-buffered sdoc-lexica
             - **A file a Bash command changes without naming it goes unseen,** as through a glob or a `find`, and a command is watched for 20 files at most (@plugin-hooks).
             - **A skill run in a fork is briefed although it has the conversation.** Its spawn raises no event the plugin sees, and Claude Code does not list it as a fork, so its first tool call brings the index, about 750 tokens. Telling it apart would mean reading its conversation, which can cost more than the brief.
             - **A helper agent in its own worktree is briefed from the main checkout.** The worktree is made after the brief is written, and nothing says there will be one. The copy starts from the last commit, so the brief can list a file the copy lacks, or an older summary; the helper's tools read its copy.
-            - **A `lexica/` directory added mid-conversation,** in a project that already had one, is seen in the next conversation, or after a `/clear` or a compaction.
+            - **A `lexica/` directory, or a first `.sdoc` file, made in the middle of a session** is seen by the next one, as is one in another project the session moves to with `/cd`.
+            - **A `lexica/` directory or an `.sdoc` file more than five levels below the project's root, or past the first 2,000 folders,** is not found, so that a vast project does not slow the start of a session. The folders nearest the root are searched first, and the debug log (@plugin-verbose) says when the search stopped at that number.
+            - **Without `lexica/`, the guides are not shown again after a compaction,** since the plugin infers one from the prompts, which it does not look at there. After a `/clear` they are.
             - **Every walk checks each file's permission.** The index, a brief, and each `list`, `search` and `backlinks` call put every `.sdoc` file they walk to the permission check, with a look at where it leads, and nothing is remembered between calls. Not measured on a large tree yet: the index's and each tool's line in the debug log (@plugin-verbose) say how many files a walk checked and how long it took.
             - **Ages come from commits,** so an uncommitted edit, an untracked file or a shallow clone shows an age that is wrong or none (@plugin-ages).
-            - **The skills are listed in every project,** with a `lexica/` directory or not: a plugin cannot hide a skill per project. The lexica skill's description says the index announces a project's knowledge, so where there is no index there is none to look for.
+            - **The skills are listed in every project,** with a `lexica/` directory or not: a plugin cannot hide a skill per project. The lexica skill's description says it serves only where the conversation carries the plugin's index.
             - **Mentions, autocomplete and the permission question are checked by hand only.** The tests drive the hooks' code, not Claude Code raising them (@plugin-testing).
         }
 
@@ -447,7 +461,7 @@ tail -f ~/sdoc-debug.log | grep --line-buffered sdoc-lexica
 
         {[.]
             - a model other than Anthropic's Claude models: the evals and the checks by hand used Haiku, Sonnet and Opus only;
-            - the earliest Claude Code version that runs the plugin's hooks module; it is tested on 2.1.312 and 2.1.318 only;
+            - the earliest Claude Code version that runs the plugin's hooks module; it is tested on 2.1.312, 2.1.318 and 2.1.349 only;
             - that a repository's `.claude/settings.json` loads the plugin with no install step (@team-rollout);
             - Cowork and claude.ai, where only the absence of a top-level `bin/` folder has been checked.
         }
@@ -484,12 +498,23 @@ claude plugin marketplace add entropicwarrior/sdoc --sparse .claude-plugin plugi
 claude plugin install sdoc-lexica@sdoc
         ```
 
-        To turn it off, `claude plugin disable sdoc-lexica@sdoc` (`enable` turns it back on); to remove it, `claude plugin uninstall sdoc-lexica@sdoc`. `/plugin` in a session does both.
+        # Switching It Off @turn-off
+        {
+            {[table]
+                For | Do
+                yourself, in one project | Put `{"enabledPlugins": {"sdoc-lexica@sdoc": false}}` in the project's `.claude/settings.local.json`
+                everyone, in one repository | The same, in its `.claude/settings.json`
+                yourself, everywhere | `claude plugin disable sdoc-lexica@sdoc` (`enable` turns it back on)
+                yourself, for good | `claude plugin uninstall sdoc-lexica@sdoc`
+            }
+
+            A project's setting holds over your own: with the plugin enabled for every project, the local `false` keeps it from loading there at all, skills included (checked on 2.1.349). It takes effect at the next session.
+        }
 
         # Requirements @plugin-requirements
         {
             {[.]
-                - A Claude Code that runs mods. The plugin is tested on 2.1.312 and 2.1.318; the earliest version that runs it is not known (@plugin-limits).
+                - A Claude Code that runs mods. The plugin is tested on 2.1.312, 2.1.318 and 2.1.349; the earliest version that runs it is not known (@plugin-limits).
                 - Mods enabled. An organisation's managed settings can switch them off. The skills still load then, but the tools and hooks do not.
             }
 

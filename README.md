@@ -119,7 +119,7 @@ Total cost for a precise answer: ~750 tokens. The same lookup in Markdown requir
 
 What it adds:
 - the `/sdoc-lexica:authoring` and `/sdoc-lexica:lexica` skills;
-- read-only tools: `mcp__sdoc-lexica__list`, `outline`, `read`, `search`, `guides` and `check`;
+- read-only tools, in a project with `.sdoc` files: `mcp__sdoc-lexica__list`, `outline`, `read`, `search`, `guides`, `check` and `backlinks`;
 - hooks:
   - a `lexica/` index on the first prompt;
   - a file's reading guide on its first Read;
