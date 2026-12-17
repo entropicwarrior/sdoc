@@ -41,19 +41,15 @@ const SKIP_DIRS = new Set(["node_modules", "dist", "build", "out", "target", "ve
 
 // --- Paths, without Node's path module ---
 //
-// Both separators are accepted; a path is rebuilt with the separator it
-// already uses, so a Windows path stays one.
-
-function separatorOf(p) {
-  return p.includes("\\") && !p.includes("/") ? "\\" : "/";
-}
+// Both separators are accepted, and a path always comes out with /, which
+// Windows takes as well: two paths to one file are then equal however each was
+// written (a Read's with \, a link's with /).
 
 function isAbsolutePath(p) {
   return /^([A-Za-z]:)?[\\/]/.test(p);
 }
 
 function normalizePath(p) {
-  const sep = separatorOf(p);
   const drive = (p.match(/^[A-Za-z]:/) || [""])[0];
   const rest = p.slice(drive.length);
   const absolute = /^[\\/]/.test(rest);
@@ -64,38 +60,38 @@ function normalizePath(p) {
     if (segment === ".." && absolute) continue;
     out.push(segment);
   }
-  if (absolute) return drive + sep + out.join(sep);
-  return drive + (out.join(sep) || ".");
+  if (absolute) return drive + "/" + out.join("/");
+  return drive + (out.join("/") || ".");
 }
 
 // rel resolved against base; an absolute rel stands on its own.
 function joinPath(base, rel) {
   if (isAbsolutePath(rel)) return normalizePath(rel);
-  return normalizePath(base + separatorOf(base) + rel);
+  return normalizePath(base + "/" + rel);
 }
 
 function dirName(p) {
   const normal = normalizePath(p);
-  const cut = Math.max(normal.lastIndexOf("/"), normal.lastIndexOf("\\"));
+  const cut = normal.lastIndexOf("/");
   if (cut < 0) return ".";
   return cut === 0 || /^[A-Za-z]:$/.test(normal.slice(0, cut)) ? normal.slice(0, cut + 1) : normal.slice(0, cut);
 }
 
 function baseName(p) {
-  return normalizePath(p).split(/[\\/]/).pop();
+  return normalizePath(p).split("/").pop();
 }
 
 // True when p is base or lies under it.
 function isInside(base, p) {
-  const b = normalizePath(base).replace(/\\/g, "/").replace(/\/$/, "");
-  const q = normalizePath(p).replace(/\\/g, "/");
+  const b = normalizePath(base).replace(/\/$/, "");
+  const q = normalizePath(p);
   return q === b || q.startsWith(b + "/");
 }
 
 // p relative to base when it lies under base, else p unchanged.
 function shownPath(p, base) {
   if (!base || !isInside(base, p)) return p;
-  const b = normalizePath(base).replace(/[\\/]$/, "");
+  const b = normalizePath(base).replace(/\/$/, "");
   return normalizePath(p).slice(b.length + 1) || ".";
 }
 
@@ -228,6 +224,17 @@ async function findSdocEntries(dir, list) {
 }
 
 // --- One document ---
+//
+// Each function here takes a document as its text, or as the parse parseDoc
+// made of it, for a caller that asks several things of one text.
+
+// A text with its parse, { text, nodes, errors }; a parse as it is. Whoever
+// uses the nodes must not change them.
+function parseDoc(doc) {
+  if (typeof doc !== "string") return doc;
+  const { nodes, errors } = parseSdoc(doc);
+  return { text: doc, nodes, errors };
+}
 
 function documentTitle(nodes, filePath) {
   const doc = getDocumentScope(nodes);
@@ -242,8 +249,8 @@ function lineCount(text) {
 
 // What a reader needs to decide whether to open a file: { path, type, title,
 // about, lines }. about is null when the file has none.
-function describeText(text, filePath) {
-  const { nodes } = parseSdoc(text);
+function describeText(doc, filePath) {
+  const { text, nodes } = parseDoc(doc);
   const { meta } = extractMeta(nodes);
   return {
     path: filePath,
@@ -274,8 +281,8 @@ function sectionNodes(nodes) {
 
 // Each section of a document with its id, title, depth, line range and
 // preview, plus which signposts the document has.
-function outlineText(text, filePath) {
-  const { nodes } = parseSdoc(text);
+function outlineText(doc, filePath) {
+  const { text, nodes } = parseDoc(doc);
   const listed = listSections(nodes);
   const sections = sectionNodes(nodes).map(({ node, depth }, i) => ({
     id: node.id || null,
@@ -286,10 +293,10 @@ function outlineText(text, filePath) {
     lineEnd: node.lineEnd,
     preview: listed[i] ? listed[i].preview : ""
   }));
-  const doc = getDocumentScope(nodes);
+  const root = getDocumentScope(nodes);
   return {
     path: filePath,
-    id: doc && doc.hasHeading && doc.id ? doc.id : null,
+    id: root && root.hasHeading && root.id ? root.id : null,
     title: documentTitle(nodes, filePath),
     lines: lineCount(text),
     about: extractAbout(nodes),
@@ -323,13 +330,13 @@ function scopeNamed(nodes, id) {
 // content is the section flattened to plain text instead, as extractSection
 // flattens it, from the node itself: two sections may share a title slug. Null
 // when no section has that id.
-function readSectionText(text, id, { text: asText = false } = {}) {
-  const { nodes } = parseSdoc(text);
+function readSectionText(doc, id, { text: asText = false } = {}) {
+  const { text, nodes } = parseDoc(doc);
   const node = scopeNamed(nodes, id);
   if (!node) return null;
-  const doc = node === getDocumentScope(nodes) ? node : null;
-  const result = { title: node.title, id: node.id || null, lineStart: node.lineStart, lineEnd: node.lineEnd, whole: Boolean(doc) };
-  if (asText && doc) {
+  const whole = node === getDocumentScope(nodes);
+  const result = { title: node.title, id: node.id || null, lineStart: node.lineStart, lineEnd: node.lineEnd, whole };
+  if (asText && whole) {
     // The document's signposts and @meta left out: its sections one by one.
     result.content = sectionNodes(nodes)
       .filter(({ depth }) => depth === 0)
@@ -349,8 +356,8 @@ function readSectionText(text, id, { text: asText = false } = {}) {
 // { about, readingGuide, relatedResources, editingGuide }, each null when
 // absent. readingGuide and relatedResources come as data
 // (extractReadingGuide, extractRelatedResources).
-function guidesText(text) {
-  const { nodes } = parseSdoc(text);
+function guidesText(doc) {
+  const { nodes } = parseDoc(doc);
   const resources = extractRelatedResources(nodes);
   return {
     about: extractAbout(nodes),
@@ -362,9 +369,8 @@ function guidesText(text) {
 
 // The lines a signpost (or @meta) of the document spans, { lineStart,
 // lineEnd }, or null when it has none: a reader shown those lines has read it.
-function signpostRange(text, id) {
-  let nodes;
-  try { nodes = parseSdoc(text).nodes; } catch { return null; }
+function signpostRange(doc, id) {
+  const { nodes } = parseDoc(doc);
   const wanted = String(id || "").replace(/^@/, "").toLowerCase();
   const scope = reservedScopes(nodes).find((n) => n.id.toLowerCase() === wanted);
   return scope ? { lineStart: scope.lineStart, lineEnd: scope.lineEnd } : null;
@@ -374,39 +380,45 @@ function signpostRange(text, id) {
 // misplaced @meta is caught too), references and citations on the body. Each
 // is { type, severity, message, lineStart }. resolveFilePath(href) says
 // whether a linked file exists; without it, file links are not checked.
-function checkText(text, { resolveFilePath } = {}) {
-  const { parsed, body } = checked(text);
-  return findingsIn(parsed, body, validateRefs(body, resolveFilePath ? { resolveFilePath } : {}));
+function checkText(doc, { resolveFilePath } = {}) {
+  const { body, before, after } = checkParts(parseDoc(doc));
+  return [...before, ...validateRefs(body, resolveFilePath ? { resolveFilePath } : {}), ...after];
 }
 
-// A document parsed for checking, and its body without @meta.
-function checked(text) {
-  const parsed = parseSdoc(text);
-  return { parsed, body: extractMeta(parsed.nodes).nodes };
-}
-
-function findingsIn(parsed, body, refs) {
-  return [
-    ...parsed.errors.map((e) => ({ type: "parse-error", severity: "error", message: e.message, lineStart: e.line })),
-    ...validateSignposts(parsed.nodes),
-    ...refs,
-    ...validateCitations(body)
-  ];
+// What checking takes that the text alone decides, kept on the parse, so a
+// parse checked again works out only what other files decide: { body, before,
+// after }, the document without @meta, and the findings reported before and
+// after those of its references.
+function checkParts(parsed) {
+  if (!parsed.checkParts) {
+    const body = extractMeta(parsed.nodes).nodes;
+    parsed.checkParts = {
+      body,
+      before: [
+        ...parsed.errors.map((e) => ({ type: "parse-error", severity: "error", message: e.message, lineStart: e.line })),
+        ...validateSignposts(parsed.nodes)
+      ],
+      after: validateCitations(body)
+    };
+  }
+  return parsed.checkParts;
 }
 
 // checkText with an asynchronous resolveFilePath, for a runtime whose file
-// system is asynchronous. validateRefs asks synchronously, so it runs twice
-// over the one parse: once to learn which hrefs it asks about, all looked up
-// at once, then with the answers.
-async function checkTextAsync(text, { resolveFilePath } = {}) {
-  if (!resolveFilePath) return checkText(text);
-  const { parsed, body } = checked(text);
-  const asked = new Set();
-  validateRefs(body, { resolveFilePath: (href) => { asked.add(href); return true; } });
-  const hrefs = [...asked];
-  const answers = await Promise.all(hrefs.map((href) => resolveFilePath(href)));
-  const found = new Set(hrefs.filter((_, i) => answers[i]));
-  return findingsIn(parsed, body, validateRefs(body, { resolveFilePath: (href) => found.has(href) }));
+// system is asynchronous. validateRefs asks synchronously, so it runs once
+// more to learn which hrefs it asks about (kept on the parse too), which are
+// then all looked up at once.
+async function checkTextAsync(doc, { resolveFilePath } = {}) {
+  const parsed = parseDoc(doc);
+  if (!resolveFilePath) return checkText(parsed);
+  if (!parsed.hrefs) {
+    const asked = new Set();
+    validateRefs(checkParts(parsed).body, { resolveFilePath: (href) => { asked.add(href); return true; } });
+    parsed.hrefs = [...asked];
+  }
+  const answers = await Promise.all(parsed.hrefs.map((href) => resolveFilePath(href)));
+  const found = new Set(parsed.hrefs.filter((_, i) => answers[i]));
+  return checkText(parsed, { resolveFilePath: (href) => found.has(href) });
 }
 
 // --- Many documents ---
@@ -475,10 +487,11 @@ function snippetOf(text, term, width = 140) {
 
 // Every .sdoc file under dirs as { path, text, nodes }, each once, nodes
 // being its parse (null when it does not parse; whoever uses the doc skips
-// it). cache, when given, is a Map kept between calls, by path: a file whose
-// path, size and modification time (describeKey) it holds is neither read
-// nor parsed again. A file the listing gives no size or time for is read
-// every time. Whoever uses the nodes must not change them.
+// it). cache, when given, is a Map kept between calls (cachedDoc): a file whose
+// path, size and modification time (describeKey) it holds is neither read nor
+// parsed again, and one whose text it holds is read but not parsed. A file the
+// listing gives no size or time for is read every time. Whoever uses the nodes
+// must not change them.
 async function readDocs(dirs, io, { cache } = {}) {
   const docs = [];
   const seen = new Set();
@@ -489,18 +502,35 @@ async function readDocs(dirs, io, { cache } = {}) {
       seen.add(file);
       const key = cache ? describeKey(entry) : null;
       const held = key ? cache.get(file) : null;
-      if (held && held.key === key) {
-        docs.push({ path: file, text: held.text, nodes: held.nodes });
-        continue;
+      let doc = held && held.key === key ? held.doc : null;
+      if (!doc) {
+        let text;
+        try { text = await io.read(file); } catch { continue; }
+        doc = cachedDoc(cache, file, text, key);
       }
-      let text;
-      try { text = await io.read(file); } catch { continue; }
-      const nodes = parsedNodes(text);
-      if (key) cache.set(file, { key, text, nodes });
-      docs.push({ path: file, text, nodes });
+      docs.push({ path: file, text: doc.text, nodes: doc.nodes });
     }
   }
   return docs;
+}
+
+// The parse of text, the file at filePath's (parseDoc; its nodes null when it
+// does not parse), out of cache, a Map of path → { key, doc }: the one it holds
+// when that is of this same text, else made now and kept. key is what readDocs
+// knows the file on disk by (describeKey); without one, the next walk reads the
+// file again, and parses it only if its text has changed. Without cache, made
+// each time.
+function cachedDoc(cache, filePath, text, key = null) {
+  const path = normalizePath(filePath);
+  const held = cache ? cache.get(path) : null;
+  if (held && held.doc.text === text) {
+    if (key) held.key = key;
+    return held.doc;
+  }
+  let doc;
+  try { doc = parseDoc(text); } catch { doc = { text, nodes: null, errors: [] }; }
+  if (cache) cache.set(path, { key, doc });
+  return doc;
 }
 
 // A text's parse, or null when it does not parse.
@@ -563,7 +593,9 @@ function wordCount(text) {
 // preamble, or the whole body of a file with no sections), as a unit, or null
 // when it holds none. With a headed root, the unit is the root, named by its
 // id or title slug, its heading line not counted as text; without one, the
-// file, which no id names, titled (top level).
+// file, which no id names, titled (top level). stretches are the runs of lines
+// the text stands in, cut where a section or a signpost lies between: a hit is
+// given the one it is in, never the root's own range, which is the whole file.
 function rootUnit(filePath, nodes, lines) {
   const doc = getDocumentScope(nodes);
   const headed = doc && doc.hasHeading ? doc : null;
@@ -572,14 +604,25 @@ function rootUnit(filePath, nodes, lines) {
   const own = ownLines(lines, scope).filter(({ n }) =>
     !(headed && n === headed.lineStart) && !reserved.some((r) => n >= r.lineStart && n <= r.lineEnd));
   if (!wordCount(own.map((l) => l.text).join("\n"))) return null;
+  const stretches = [];
+  let current = null;
+  let next = 0;
+  for (const { n, text } of own) {
+    const bare = text.trim();
+    if (n !== next) current = null;
+    next = n + 1;
+    const rootBrace = headed && ((bare === "{" && !stretches.length) || (bare === "}" && n === scope.lineEnd));
+    if (!bare || rootBrace) continue;
+    if (current) current.lineEnd = n;
+    else stretches.push(current = { lineStart: n, lineEnd: n });
+  }
   return {
     path: filePath,
     id: headed && headed.id ? headed.id : null,
     derivedId: headed && headed.title ? slugify(headed.title) : null,
     title: headed && headed.title ? headed.title : "(top level)",
     untitled: !(headed && headed.title),
-    lineStart: scope.lineStart,
-    lineEnd: scope.lineEnd,
+    stretches,
     lines: own
   };
 }
@@ -626,7 +669,9 @@ function searchUnits(docs) {
 // half the words or more. total
 // counts them all, hits keeps the best limit. Each hit is { path, id, derivedId, title, line, snippet,
 // score, missing, lineStart, lineEnd }, missing being the words it lacks; a
-// file's @about is a hit with the id "about" and its text as about.
+// file's @about is a hit with the id "about" and its text as about, and text
+// outside any section one marked outside, with the lines of the stretch of it
+// that line is in.
 function rankSections(docs, query, { limit = 20 } = {}) {
   const terms = queryTerms(query);
   const none = { hits: [], total: 0, matched: 0, terms };
@@ -659,11 +704,13 @@ function rankSections(docs, query, { limit = 20 } = {}) {
     // Prefer a body line to the heading line, which repeats the title.
     const term = terms.find((_, i) => u.counts[i]);
     const matching = u.lines.filter((l) => l.text.toLowerCase().includes(term));
-    const line = matching.find((l) => !/^\s*#/.test(l.text)) || matching[0] || u.lines[0] || { n: u.lineStart, text: u.title };
+    const line = matching.find((l) => !/^\s*#/.test(l.text)) || matching[0];
+    const range = u.stretches ? u.stretches.find((s) => line.n >= s.lineStart && line.n <= s.lineEnd) : u;
     const hit = {
       path: u.path, id: u.id, derivedId: u.derivedId, title: u.title, line: line.n, snippet: snippetOf(line.text, term),
-      score, missing: terms.filter((_, i) => !u.counts[i]), lineStart: u.lineStart, lineEnd: u.lineEnd
+      score, missing: terms.filter((_, i) => !u.counts[i]), lineStart: range.lineStart, lineEnd: range.lineEnd
     };
+    if (u.stretches) hit.outside = true;
     if (u.about) hit.about = u.about;
     return hit;
   });
@@ -1055,6 +1102,7 @@ module.exports = {
   isSdocFile,
   surveyProject,
   findSdocFiles,
+  parseDoc,
   describeText,
   outlineText,
   readSectionText,
@@ -1065,6 +1113,7 @@ module.exports = {
   listFiles,
   findSdocEntries,
   readDocs,
+  cachedDoc,
   rankSections,
   rankFiles,
   hrefPaths,

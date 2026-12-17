@@ -59,9 +59,9 @@ export function indexBudget(size) {
 // compacted or cleared, since what was shown is then gone from it. With it,
 // what a reset leaves: whether the plugin's tools are registered (tools), so
 // that no text names one that is not there; what each project holds (surveys,
-// by cwd: projectSurvey), looked for once; and each knowledge file's parse
-// (parsed, by path, for kb.readDocs), keyed by the file's size and
-// modification time.
+// by cwd: projectSurvey), looked for once; and the last parse of each file
+// (parsed, by path: kb.cachedDoc), good for as long as the file's text is the
+// same.
 export function createState() {
   return {
     indexSent: false, readSeen: new Set(), nudged: new Set(), editAcked: new Set(), opening: null, usage: null,
@@ -190,6 +190,35 @@ export function lostOpeningIn(state, messages) {
   return false;
 }
 
+// A writer of the conversation's state that keeps its writes in order:
+// keep(write) writes what current() gives, unless that is what was last
+// written, which at first is what current() gives now. One write at a time,
+// and each takes the state as it is when its turn comes, so an older one never
+// lands over a newer. What was written counts as such only once it is: a write
+// that fails leaves the next keep() to write again.
+export function stateWriter(current) {
+  let last = JSON.stringify(current());
+  let queue = Promise.resolve();
+  async function turn(write) {
+    const value = current();
+    const text = JSON.stringify(value);
+    if (text === last) return;
+    last = null;
+    try {
+      await write(value);
+      last = text;
+    } catch { /* not written: the next turn tries */ }
+  }
+  return {
+    keep(write) {
+      queue = queue.then(() => turn(write));
+      return queue;
+    },
+    // Takes value as what the store holds.
+    holds(value) { last = JSON.stringify(value); }
+  };
+}
+
 function seenKey(agentId, filePath) {
   return (agentId || "main") + "\n" + kb.normalizePath(filePath);
 }
@@ -209,6 +238,13 @@ async function readText(io, filePath) {
   } catch {
     return null;
   }
+}
+
+// The parse of a file's text, out of the conversation's state when it holds
+// the one of this same text: an edit's findings before it are then worked out
+// from the parse made after the last one.
+function parseOf(state, filePath, text) {
+  return kb.cachedDoc(state && state.parsed, filePath, text);
 }
 
 // Whether the plugin's tools can be named: they are registered only in a
@@ -421,13 +457,13 @@ function leftOutLine({ left, outside }) {
 // worktree: either is passed over, so a cd into one leaves the project as it
 // is; so does a cd anywhere else.
 export async function projectFor(io, { root, shell }) {
-  if (!root) return shell;
-  if (!shell) return root;
+  if (!root) return kb.normalizePath(shell);
   const top = kb.normalizePath(root);
+  if (!shell) return top;
   let dir = kb.normalizePath(shell);
   let ours;
   for (;;) {
-    if (dir === top) return root;
+    if (dir === top) return top;
     const git = await readText(io, kb.joinPath(dir, ".git"));
     const common = git === null ? null : worktreeCommon(dir, git);
     if (common) {
@@ -435,7 +471,7 @@ export async function projectFor(io, { root, shell }) {
       if (ours && await realPath(io, common) === await realPath(io, ours)) return dir;
     }
     const parent = kb.dirName(dir);
-    if (parent === dir) return root;
+    if (parent === dir) return top;
     dir = parent;
   }
 }
@@ -515,7 +551,7 @@ async function describedFiles(io, cwd, dirs, { cached = true } = {}) {
   const now = Math.floor(await nowMs(io) / 1000);
   return {
     files: files.map((f) => {
-      const changed = changes.get(changedKey(f.path));
+      const changed = changes.get(f.path);
       return changed === undefined ? f : { ...f, changed };
     }),
     now
@@ -632,14 +668,8 @@ function unquoteGitPath(name) {
     c.length === 3 ? String.fromCharCode(parseInt(c, 8)) : escapes[c] || c);
 }
 
-// The key lastChanges answers a file's time under: its path normalised, with
-// / separators whatever the platform, as git writes them.
-export function changedKey(p) {
-  return kb.normalizePath(p).replace(/\\/g, "/");
-}
-
-// When each file under dirs last changed, by git: a Map from changedKey(path)
-// to seconds since the epoch, or null when there is no io.run, cwd is not in
+// When each file under dirs last changed, by git: a Map from its path
+// (kb.normalizePath) to seconds since the epoch, or null when there is no io.run, cwd is not in
 // a repository, or git fails or takes over GIT_TIMEOUT_MS. One git log per
 // call, from cwd (paths relative to it, so a cwd below the repository's root
 // works); register.mjs keeps the answer a minute, so the index and a
@@ -665,7 +695,7 @@ export async function lastChanges(io, cwd, dirs) {
     return null;
   }
   const changes = new Map();
-  for (const [rel, sec] of parseGitLog(answer.stdout)) changes.set(changedKey(kb.joinPath(cwd, rel)), sec);
+  for (const [rel, sec] of parseGitLog(answer.stdout)) changes.set(kb.joinPath(cwd, rel), sec);
   note(io, `ages from git log: ${plural(changes.size, "file")}${answer.isStdoutTruncated ? " (its output was cut at 4 MiB)" : ""}`);
   return changes;
 }
@@ -786,12 +816,13 @@ export const READ_DEFAULT_LINES = 2000;
 // Marks a file's editing guide as shown to this agent when lines first to
 // last of its text hold the @editing-guide scope whole: an agent that has
 // read the guide, through Read or the plugin's tools, is not given it again
-// with its first edit's result. True when this marked it.
-function guideShownIn(state, { filePath, text, agentId, first, last }) {
+// with its first edit's result. True when this marked it. doc is the file's
+// parse, here and below (parseOf).
+function guideShownIn(state, { filePath, doc, agentId, first, last }) {
   if (!state) return false;
   const key = seenKey(agentId, filePath);
   if (state.editAcked.has(key)) return false;
-  const range = kb.signpostRange(text, "editing-guide");
+  const range = kb.signpostRange(doc, "editing-guide");
   if (!range || first > range.lineStart || last < range.lineEnd) return false;
   state.editAcked.add(key);
   return true;
@@ -801,11 +832,11 @@ function guideShownIn(state, { filePath, text, agentId, first, last }) {
 // yet in the conversation, as { text, what }, or null when it has, or the
 // file has neither. The file counts as met from now on, however it was
 // opened: Read, or the outline, read and guides tools.
-function firstMeeting(state, { filePath, text, agentId, cwd }) {
+function firstMeeting(state, { filePath, doc, agentId, cwd }) {
   const key = seenKey(agentId, filePath);
   if (state.readSeen.has(key)) return null;
   state.readSeen.add(key);
-  const g = kb.guidesText(text);
+  const g = kb.guidesText(doc);
   const guides = kb.formatReadingGuides(filePath, g, { base: cwd });
   if (!guides) return null;
   const what = "its " + [g.readingGuide ? "reading guide" : null, g.relatedResources ? "related resources" : null].filter(Boolean).join(" and ");
@@ -815,28 +846,37 @@ function firstMeeting(state, { filePath, text, agentId, cwd }) {
 // What to add after a Read of an .sdoc file, or null: on the first Read of
 // the file by this agent, its reading guide and related resources; and, when
 // a large file was read whole, its outline, once. Lines that held the
-// editing guide count as showing it (guideShownIn).
+// editing guide count as showing it (guideShownIn). The file is not read again
+// once there is nothing left to show of it, nor parsed again while its text is
+// the one last parsed.
 export async function afterRead(io, state, { filePath, offset, limit, agentId, cwd }) {
   const shown = kb.shownPath(filePath, cwd);
+  const key = seenKey(agentId, filePath);
+  const wasWhole = offset === undefined && limit === undefined;
+  const who = agentId ? ` (agent ${agentId})` : "";
+  const seen = "nothing added (already shown in this conversation)";
+  if (state.readSeen.has(key) && state.editAcked.has(key) && (!wasWhole || state.nudged.has(key))) {
+    note(io, `Read ${shown}${who}: ${seen}`);
+    return null;
+  }
   const text = await readText(io, filePath);
   if (text === null) {
     note(io, `Read ${shown}: could not read it, nothing added`);
     return null;
   }
-  const key = seenKey(agentId, filePath);
+  const doc = parseOf(state, filePath, text);
   const firstRead = !state.readSeen.has(key);
   const added = [];
   const parts = [];
-  const signposts = firstMeeting(state, { filePath, text, agentId, cwd });
+  const signposts = firstMeeting(state, { filePath, doc, agentId, cwd });
   if (signposts) {
     parts.push(signposts.text);
     added.push(signposts.what);
   }
   const lineCount = text.split("\n").length;
-  const wasWhole = offset === undefined && limit === undefined;
   if (lineCount > LARGE_FILE_LINES && wasWhole && !state.nudged.has(key)) {
     state.nudged.add(key);
-    const outline = kb.formatOutline(kb.outlineText(text, filePath), { base: cwd, maxDepth: 1, previews: false });
+    const outline = kb.formatOutline(kb.outlineText(doc, filePath), { base: cwd, maxDepth: 1, previews: false });
     const ways = hasTools(state) ? "mcp__sdoc-lexica__read reads sections by id, and Read with offset/limit a range of lines"
       : "Read with offset/limit reads a range of lines";
     parts.push(`${shown} has ${lineCount} lines and was read whole. Its outline, below, gives each section's id and lines: ` +
@@ -845,12 +885,10 @@ export async function afterRead(io, state, { filePath, offset, limit, agentId, c
   }
   const first = Math.max(1, Number(offset) || 1);
   const last = limit === undefined ? first + READ_DEFAULT_LINES - 1 : first + Number(limit) - 1;
-  const guideRead = guideShownIn(state, { filePath, text, agentId, first, last })
+  const guideRead = guideShownIn(state, { filePath, doc, agentId, first, last })
     ? "; its editing guide was in the lines read, so its first edit is not given it again" : "";
-  const who = agentId ? ` (agent ${agentId})` : "";
-  note(io, (added.length
-    ? `Read ${shown}${who}: added ${added.join(" and ")}`
-    : `Read ${shown}${who}: nothing added (${firstRead ? "no reading guide or related resources" : "already shown in this conversation"})`) + guideRead);
+  note(io, `Read ${shown}${who}: ` + (added.length ? `added ${added.join(" and ")}`
+    : firstRead ? "nothing added (no reading guide or related resources)" : seen) + guideRead);
   return parts.length ? parts.join("\n\n") : null;
 }
 
@@ -971,12 +1009,14 @@ async function hrefExists(io, docDir, href, roots) {
   return false;
 }
 
-// The findings for a file's text; cwd is the project, which bounds the links
-// looked at (hrefExists). Without one, every link is.
-async function findingsOf(io, filePath, text, cwd) {
+// The findings for a file, doc being its parse; cwd is the project, which
+// bounds the links looked at (hrefExists). Without one, every link is. The
+// linked files are looked for every time, even for a parse checked before: one
+// may have gone since.
+async function findingsOf(io, filePath, doc, cwd) {
   const docDir = kb.dirName(filePath);
   const roots = cwd ? [cwd, await realPath(io, cwd)] : null;
-  return kb.checkTextAsync(text, { resolveFilePath: (href) => hrefExists(io, docDir, href, roots) });
+  return kb.checkTextAsync(doc, { resolveFilePath: (href) => hrefExists(io, docDir, href, roots) });
 }
 
 // What identifies a finding across an edit. Line numbers move when lines are
@@ -993,7 +1033,7 @@ export const LINKED_GUIDE_CHARS = 6000;
 // Where a path leads through links, when the io can tell; else the path.
 async function realPath(io, path) {
   if (!io.realPath) return path;
-  try { return (await io.realPath(path)) || path; } catch { return path; }
+  try { return kb.normalizePath((await io.realPath(path)) || path); } catch { return path; }
 }
 
 // The sections an editing guide links to ([text](file.sdoc#id), or #id in
@@ -1017,7 +1057,7 @@ export async function linkedSections(io, filePath, guide, cwd, state) {
       const real = await realPath(io, target);
       if (!roots.some((root) => kb.isInside(root, real)) || await readBarred(io, target)) continue;
       const text = await readText(io, target);
-      if (text !== null) return { target, text };
+      if (text !== null) return { target, doc: parseOf(state, target, text) };
     }
     return null;
   }
@@ -1027,9 +1067,9 @@ export async function linkedSections(io, filePath, guide, cwd, state) {
     const fragment = to.fragment;
     const found = await readable(to.paths);
     if (!found || seen.has(found.target + "#" + fragment)) continue;
-    const { target, text } = found;
+    const { target, doc } = found;
     seen.add(target + "#" + fragment);
-    const section = kb.readSectionText(text, fragment, { text: true });
+    const section = kb.readSectionText(doc, fragment, { text: true });
     if (!section) continue;
     const shown = kb.formatSection(target, section, { base: cwd });
     if (shown.length <= room) {
@@ -1045,10 +1085,10 @@ export async function linkedSections(io, filePath, guide, cwd, state) {
   return { text: "The sections the guide links to:\n\n" + parts.concat(pointers.length ? [pointers.join("\n")] : []).join("\n\n"), count };
 }
 
-// The editing guide of a file, with the sections it links to: { text, what },
-// or null when the file has none.
-async function editingGuideOf(io, filePath, fileText, cwd, state) {
-  const guide = kb.guidesText(fileText).editingGuide;
+// The editing guide of a file, doc being its parse, with the sections it links
+// to: { text, what }, or null when the file has none.
+async function editingGuideOf(io, filePath, doc, cwd, state) {
+  const guide = kb.guidesText(doc).editingGuide;
   if (!guide) return null;
   const linked = await linkedSections(io, filePath, guide, cwd, state);
   return {
@@ -1073,18 +1113,18 @@ export async function beforeEdit(io, state, { filePath, agentId, cwd }) {
     note(io, `Edit ${kb.shownPath(filePath, cwd)}: not read, ${BARRED[barred]}`);
     return { snapshot: null, guide: null };
   }
-  const exists = await (async () => io.exists(filePath))().catch(() => false);
-  const text = exists ? await readText(io, filePath) : null;
+  const text = await readText(io, filePath);
   if (text === null) return { snapshot: [], guide: null };
-  const guide = state.editAcked.has(seenKey(agentId, filePath)) ? null : await editingGuideOf(io, filePath, text, cwd, state);
-  return { snapshot: await findingsOf(io, filePath, text, cwd), guide };
+  const doc = parseOf(state, filePath, text);
+  const guide = state.editAcked.has(seenKey(agentId, filePath)) ? null : await editingGuideOf(io, filePath, doc, cwd, state);
+  return { snapshot: await findingsOf(io, filePath, doc, cwd), guide };
 }
 
-// What a change did to a file's findings: added, those in text that snapshot
-// did not have, a finding counted as often as it occurs; cleared, how many of
-// snapshot's are gone; total, how many text has.
-async function findingsChange(io, filePath, text, snapshot, cwd) {
-  const now = await findingsOf(io, filePath, text, cwd);
+// What a change did to a file's findings: added, those that snapshot did not
+// have, a finding counted as often as it occurs; cleared, how many of
+// snapshot's are gone; total, how many the file, parsed as doc, has.
+async function findingsChange(io, filePath, doc, snapshot, cwd) {
+  const now = await findingsOf(io, filePath, doc, cwd);
   const before = new Map();
   for (const f of snapshot || []) before.set(fingerprint(f), (before.get(fingerprint(f)) || 0) + 1);
   const added = now.filter((f) => {
@@ -1122,7 +1162,7 @@ export async function afterEdit(io, { filePath, snapshot, cwd, guide = null, sta
     parts.push(`This edit changed ${shown}, which has an editing guide that was not shown before the change: ` +
       `the change has not been checked against it.\n\n${guide.text}`);
   }
-  const change = await findingsChange(io, filePath, text, snapshot, cwd);
+  const change = await findingsChange(io, filePath, parseOf(state, filePath, text), snapshot, cwd);
   parts.push(change.added.length ? findingsReport(filePath, change.added, cwd, "The edit") : checkedLine(shown, "edit", change, state));
   note(io, `Edit ${shown}${agentId ? ` (agent ${agentId})` : ""}: checked, ` + changeNote(change) +
     (withGuide ? `; added ${guide.what}, after the edit` : ""));
@@ -1255,15 +1295,15 @@ export function sdocPathsIn(command, cwd) {
 // taken now, as an edit's are, since the command may change what they depend
 // on: an rm makes a link to the file it removes broken before as after. A
 // file that may not be read unasked (readBarred) is not watched. An empty map
-// when it names none. The debug log says how long that took, as a command
+// when it names none. state, when given, keeps the parses. The debug log says how long that took, as a command
 // that only reads the files (cat, grep) pays it too.
-export async function beforeBash(io, { command, cwd, shellCwd }) {
+export async function beforeBash(io, { command, cwd, shellCwd, state }) {
   const snapshot = new Map();
   const start = await nowMs(io);
   for (const filePath of sdocPathsIn(command, shellCwd || cwd)) {
     if (await readBarred(io, filePath)) continue;
     const text = await readText(io, filePath);
-    snapshot.set(filePath, { text, findings: text === null ? [] : await findingsOf(io, filePath, text, cwd) });
+    snapshot.set(filePath, { text, findings: text === null ? [] : await findingsOf(io, filePath, parseOf(state, filePath, text), cwd) });
   }
   if (snapshot.size) {
     note(io, `Bash: ${plural(snapshot.size, ".sdoc file")} read and checked before the command, in ${Math.round(await nowMs(io) - start)} ms`, { quiet: true });
@@ -1286,7 +1326,7 @@ export async function afterBash(io, state, { snapshot, agentId, cwd }) {
     const added = [];
     if (!state.editAcked.has(key)) {
       state.editAcked.add(key);
-      const guide = await editingGuideOf(io, filePath, before === null ? after : before, cwd, state);
+      const guide = await editingGuideOf(io, filePath, parseOf(state, filePath, before === null ? after : before), cwd, state);
       if (guide) {
         parts.push(`This command changed ${shown}, which has an editing guide that was not shown before the change: ` +
           `the change has not been checked against it.\n\n${guide.text}`);
@@ -1296,7 +1336,7 @@ export async function afterBash(io, state, { snapshot, agentId, cwd }) {
     // A file the command made from another it names (mv, cp, git mv) is
     // compared with that one: what the text had already is not the command's.
     const source = before === null ? [...snapshot.values()].find((s) => s.text !== null && s.text === after) : null;
-    const change = await findingsChange(io, filePath, after, source ? source.findings : findings, cwd);
+    const change = await findingsChange(io, filePath, parseOf(state, filePath, after), source ? source.findings : findings, cwd);
     parts.push(change.added.length ? findingsReport(filePath, change.added, cwd, "The command") : checkedLine(shown, "command", change, state));
     added.push(changeNote(change));
     note(io, `Bash changed ${shown}${agentId ? ` (agent ${agentId})` : ""}: ${added.join("; ")}`);
@@ -1506,9 +1546,9 @@ function unknownIdMessage(id, file, ids) {
 // most SEARCH_READ_SECTIONS of them in SEARCH_READ_CHARS. One that does not
 // fit is named with its range instead, never cut; a hit inside a section
 // already shown is passed over; an @about hit shows the summary. "" when
-// there is nothing to show. A section shown that holds a file's editing
-// guide counts as showing it (guideShownIn).
-async function searchReads(io, hits, cwd, { state, agentId } = {}) {
+// there is nothing to show. A signpost is in no section, so no hit shows an
+// editing guide.
+async function searchReads(io, hits, cwd) {
   const parts = [];
   const pointers = [];
   const shown = [];
@@ -1531,11 +1571,9 @@ async function searchReads(io, hits, cwd, { state, agentId } = {}) {
       parts.push(block);
       room -= block.length;
       shown.push(hit);
-      if (section.source !== undefined) {
-        guideShownIn(state, { filePath: hit.path, text: texts.get(hit.path), agentId, first: hit.lineStart, last: hit.lineEnd });
-      }
     } else {
-      const named = hit.id ? "@" + hit.id : hit.derivedId ? "(" + hit.derivedId + ")" : "";
+      // Text outside any section goes by its lines: its id is the whole file's.
+      const named = hit.outside ? "" : hit.id ? "@" + hit.id : hit.derivedId ? "(" + hit.derivedId + ")" : "";
       pointers.push(`- ${kb.shownPath(hit.path, cwd)} ${named ? named + " " : ""}(L${hit.lineStart}-${hit.lineEnd}): ` +
         `not included, ${block.length} chars with ${room} of ${SEARCH_READ_CHARS} left; ` +
         `${named ? "mcp__sdoc-lexica__read reads it" : "Read with offset and limit reads those lines"}.`);
@@ -1609,11 +1647,27 @@ async function answerTool(io, name, input, { cwd, state, agentId, walked }) {
     return more ? text + "\n" + more : text;
   };
   const resolve = (p) => kb.joinPath(cwd, String(p));
-  async function fileText(file) {
+  // A file's parse, text included (parseOf).
+  async function fileDoc(file) {
     if (!file) throw new Error("Missing file_path.");
     const text = await readText(io, resolve(file));
     if (text === null) throw new Error(`No such file: ${file}`);
-    return text;
+    return parseOf(state, resolve(file), text);
+  }
+  // What answer(file, doc) says of each of files, in order. One that cannot be
+  // read says why in its place, and costs the others nothing; only when none
+  // can be is it an error.
+  async function eachFile(files, answer) {
+    const parts = [];
+    let read = 0;
+    for (const file of files) {
+      let doc;
+      try { doc = await fileDoc(file); } catch (err) { parts.push(err.message); continue; }
+      read++;
+      parts.push(await answer(file, doc));
+    }
+    if (!read) throw new Error(parts.join("\n"));
+    return parts;
   }
   // The directories and .sdoc files given to look in, else the lexica/
   // directories. One that is not there, or is a file of another kind, is an
@@ -1636,8 +1690,8 @@ async function answerTool(io, name, input, { cwd, state, agentId, walked }) {
     ? paths.map((p) => kb.shownPath(p, cwd).replace(/[\\/]?$/, kb.isSdocFile(p) ? "" : "/")).join(", ")
     : "lexica/");
   // The file's signposts appended on this agent's first meeting with it.
-  function withSignposts(file, text, answer) {
-    const signposts = state ? firstMeeting(state, { filePath: resolve(file), text, agentId, cwd }) : null;
+  function withSignposts(file, doc, answer) {
+    const signposts = state ? firstMeeting(state, { filePath: resolve(file), doc, agentId, cwd }) : null;
     return signposts ? { text: answer + "\n\n" + signposts.text, withSignposts: signposts.what } : { text: answer };
   }
 
@@ -1657,45 +1711,43 @@ async function answerTool(io, name, input, { cwd, state, agentId, walked }) {
         const depth = input.depth === undefined || input.depth === null || input.depth === "" ? NaN : Number(input.depth);
         const maxDepth = Number.isFinite(depth) ? Math.max(1, Math.floor(depth)) - 1 : Infinity;
         const previews = input.previews !== false && input.previews !== "false";
-        const parts = [];
         const met = [];
-        for (const file of files.slice(0, OUTLINE_MAX_FILES)) {
-          const text = await fileText(file);
-          const o = kb.outlineText(text, resolve(file));
+        const parts = await eachFile(files.slice(0, OUTLINE_MAX_FILES), (file, doc) => {
+          const o = kb.outlineText(doc, resolve(file));
           const hidden = o.sections.filter((s) => s.depth > maxDepth).length;
           const answer = kb.formatOutline(o, { base, maxDepth, previews }) +
             (hidden ? `\n(${plural(hidden, "deeper section")} not shown)` : "");
-          const one = withSignposts(file, text, answer);
-          parts.push(one.text);
+          const one = withSignposts(file, doc, answer);
           if (one.withSignposts) met.push(files.length > 1 ? `${one.withSignposts} (${kb.shownPath(resolve(file), cwd)})` : one.withSignposts);
-        }
+          return one.text;
+        });
         const left = files.length - OUTLINE_MAX_FILES;
         if (left > 0) parts.push(`(${plural(left, "more file")} not outlined: at most ${OUTLINE_MAX_FILES} per call.)`);
         return { text: parts.join("\n\n"), withSignposts: met.length ? met.join("; ") : undefined };
       }
       case "read": {
         const file = input.file_path;
-        const text = await fileText(file);
+        const doc = await fileDoc(file);
         const ids = asList(input.ids);
         if (!ids.length) throw new Error("Missing ids: mcp__sdoc-lexica__outline lists them.");
-        const lines = text.split("\n").length;
+        const lines = doc.text.split("\n").length;
         let outline = null;
-        const outlineOnce = () => outline || (outline = kb.outlineText(text, resolve(file)));
+        const outlineOnce = () => outline || (outline = kb.outlineText(doc, resolve(file)));
         const parts = ids.map((id) => {
-          const section = kb.readSectionText(text, id, { text: input.text === true || input.text === "true" });
+          const section = kb.readSectionText(doc, id, { text: input.text === true || input.text === "true" });
           if (!section) return unknownIdMessage(id, file, sectionIdsOf(outlineOnce()));
           if (section.whole && lines > LARGE_FILE_LINES) {
             return `${file} has ${lines} lines, so here is its outline rather than the whole file. ` +
               `Read the sections you need by id.\n\n${kb.formatOutline(outlineOnce(), { base })}`;
           }
-          const large = section.whole ? null : largeSection(resolve(file), text, section, outlineOnce(), base);
+          const large = section.whole ? null : largeSection(resolve(file), doc.text, section, outlineOnce(), base);
           const shown = large ? large.opening : section;
           if (shown.source !== undefined) {
-            guideShownIn(state, { filePath: resolve(file), text, agentId, first: shown.lineStart, last: shown.lineEnd });
+            guideShownIn(state, { filePath: resolve(file), doc, agentId, first: shown.lineStart, last: shown.lineEnd });
           }
           return large ? large.text : kb.formatSection(resolve(file), section, { base });
         });
-        return withSignposts(file, text, parts.join("\n\n"));
+        return withSignposts(file, doc, parts.join("\n\n"));
       }
       case "search": {
         if (!input.query) throw new Error("Missing query.");
@@ -1705,14 +1757,13 @@ async function answerTool(io, name, input, { cwd, state, agentId, walked }) {
         if (!found.hits.length) return { text: withLeftOut(`Nothing matches "${input.query}".`) };
         const list = kb.formatSearch(found.hits, { base, total: found.total, matched: found.matched, least: found.least, terms: found.terms });
         // The sections are not counted as met: the reading guide still comes
-        // with the file's first Read, outline or read. One that holds the
-        // editing guide counts as showing that.
-        const sections = input.read === true || input.read === "true" ? await searchReads(io, found.hits, cwd, { state, agentId }) : "";
+        // with the file's first Read, outline or read.
+        const sections = input.read === true || input.read === "true" ? await searchReads(io, found.hits, cwd) : "";
         return { text: withLeftOut(list) + (sections ? "\n\n" + sections : "") };
       }
       case "guides": {
         const file = resolve(input.file_path);
-        const g = kb.guidesText(await fileText(input.file_path));
+        const g = kb.guidesText(await fileDoc(input.file_path));
         // Asked for outright, so no later first meeting repeats them, and no
         // first edit's result repeats the editing guide shown here.
         if (state) {
@@ -1729,21 +1780,20 @@ async function answerTool(io, name, input, { cwd, state, agentId, walked }) {
       case "check": {
         const files = asList(input.file_paths);
         if (!files.length) throw new Error("Missing file_paths.");
-        const parts = [];
-        for (const file of files) {
-          const findings = await findingsOf(io, resolve(file), await fileText(file), cwd);
-          parts.push(findings.length ? kb.formatFindings(resolve(file), findings, { base }) : `${kb.shownPath(resolve(file), base)}: no findings`);
-        }
+        const parts = await eachFile(files, async (file, doc) => {
+          const findings = await findingsOf(io, resolve(file), doc, cwd);
+          return findings.length ? kb.formatFindings(resolve(file), findings, { base }) : `${kb.shownPath(resolve(file), base)}: no findings`;
+        });
         return { text: parts.join("\n") };
       }
       case "backlinks": {
         const { file, id: fragment } = fileAndId(input.file_path || "");
         const id = input.id ? String(input.id) : fragment;
         const exact = input.exact === true || input.exact === "true";
-        const text = await fileText(file);
+        const doc = await fileDoc(file);
         const dirs = await pathsOf(input.paths);
         const found = await kb.backlinksFiles(resolve(file), dirs, walking(dirs), { id, exact, cache: state && state.parsed });
-        if (!found) throw new Error(id ? unknownIdMessage(id, file, sectionIdsOf(kb.outlineText(text, resolve(file)))) : `No such file: ${file}`);
+        if (!found) throw new Error(id ? unknownIdMessage(id, file, sectionIdsOf(kb.outlineText(doc, resolve(file)))) : `No such file: ${file}`);
         return { text: withLeftOut(kb.formatBacklinks(found, { base, where: placesOf(input.paths, dirs) })) };
       }
       default:

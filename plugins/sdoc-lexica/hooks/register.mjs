@@ -65,6 +65,7 @@ import {
   openingKnown,
   openingMayHaveChanged,
   projectSurvey,
+  stateWriter,
   indexForPrompt,
   afterRead,
   beforeEdit,
@@ -205,23 +206,20 @@ async function readBack($, held) {
     for (const entry of Array.isArray(value.allowed) ? value.allowed : []) {
       if (entry && typeof entry.path === "string" && typeof entry.kind === "string") held.allowed.push({ path: entry.path, kind: entry.kind });
     }
-    held.written = JSON.stringify(value);
+    held.writer.holds(value);
     note($, "what the conversation was shown, read back after a reload");
   } catch { /* nothing kept */ }
 }
 
+// held's state as $.state keeps it.
+function keptState({ state, subagents, allowed }) {
+  return { ...savedState(state), briefed: [...subagents.briefed], allowed: [...allowed] };
+}
+
 // Writes held's state to $.state after a hook that may have changed it, when
-// it did.
-async function keep($, held) {
-  const value = { ...savedState(held.state), briefed: [...held.subagents.briefed], allowed: [...held.allowed] };
-  const text = JSON.stringify(value);
-  if (text === held.written) return;
-  held.written = text;
-  try {
-    await $.state.set(CONVERSATION, value);
-  } catch {
-    held.written = "";
-  }
+// it did, after any write still under way (stateWriter).
+function keep($, held) {
+  return held.writer.keep((value) => $.state.set(CONVERSATION, value));
 }
 
 function withContext(result, text) {
@@ -252,7 +250,8 @@ export const register = (on, options = {}) => {
   const asked = new Map();
 
   // What restored and keep, above, work on.
-  const held = { state, subagents, allowed, restoring: null, written: "" };
+  const held = { state, subagents, allowed, restoring: null };
+  held.writer = stateWriter(() => keptState(held));
 
   // At the session's start, and at a reload of the module, never at a /clear
   // (prompt.submit sees that): a reload finds what $.state kept.
@@ -407,12 +406,12 @@ export const register = (on, options = {}) => {
   // A command that fails may still have changed a file (sed ran, the next
   // step failed), so only a refused one is passed over.
   on("tool.call", { tool: "Bash", command: NAMES_SDOC }, async ($, e, next) => {
+    await restored($, held);
     const files = ioOf($, allowed);
     const cwd = await projectOf($);
-    const snapshot = await beforeBash(files, { command: e.command, cwd, shellCwd: await $.session.cwd() });
+    const snapshot = await beforeBash(files, { command: e.command, cwd, shellCwd: await $.session.cwd(), state });
     const result = await next(e);
     if (result.deny !== undefined || !snapshot.size) return result;
-    await restored($, held);
     const added = await afterBash(files, state, { snapshot, agentId: e.agentId, cwd });
     await keep($, held);
     return withContext(result, added);

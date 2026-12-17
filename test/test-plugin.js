@@ -202,6 +202,11 @@ const GUIDED = doc({
 
 const PLAIN = doc({ id: "other", title: "Other", signposts: "    @about {\n        Plain file.\n    }", body: "    # Only @only\n    {\n        Text.\n    }" });
 
+// The line of text, counted from 1, that holds mark.
+function lineIn(text, mark) {
+  return text.split("\n").findIndex((l) => l.includes(mark)) + 1;
+}
+
 function bigDoc(sections) {
   const body = Array.from({ length: sections }, (_, i) =>
     `    # Part ${i} @part-${i}\n    {\n${Array.from({ length: 8 }, () => "        Line of text.").join("\n")}\n    }`).join("\n\n");
@@ -299,10 +304,12 @@ async function main() {
     assertEqual(kb.joinPath("a", "./b"), "a/b");
   });
 
-  await test("a Windows path keeps its drive and separator", () => {
-    assertEqual(kb.joinPath("C:\\proj\\docs", "..\\lexica\\a.sdoc"), "C:\\proj\\lexica\\a.sdoc");
-    assertEqual(kb.dirName("C:\\proj\\a.sdoc"), "C:\\proj");
-    assertEqual(kb.dirName("C:\\a.sdoc"), "C:\\");
+  await test("a Windows path keeps its drive and comes out with /, so two ways to write one compare equal", () => {
+    assertEqual(kb.joinPath("C:\\proj\\docs", "..\\lexica\\a.sdoc"), "C:/proj/lexica/a.sdoc");
+    assertEqual(kb.joinPath("C:\\proj", "lexica/a.sdoc"), kb.normalizePath("C:\\proj\\lexica\\a.sdoc"));
+    assertEqual(kb.dirName("C:\\proj\\a.sdoc"), "C:/proj");
+    assertEqual(kb.dirName("C:\\a.sdoc"), "C:/");
+    assertEqual(kb.shownPath("C:\\proj\\lexica\\a.sdoc", "C:\\proj"), "lexica/a.sdoc");
     assert(kb.isAbsolutePath("C:\\x") && kb.isAbsolutePath("/x") && !kb.isAbsolutePath("x"));
   });
 
@@ -572,8 +579,13 @@ async function main() {
   await test("rankSections finds text outside any section: a root's own text, a file with no headed root", () => {
     const flat = "# Release @release\n{\n    Tag the build with a signed tag before upload.\n}\n";
     const found = kb.rankSections([{ path: "/p/r.sdoc", text: flat }], "signed tag");
-    assertEqual(found.hits.map((h) => [h.id, h.title, h.line, h.lineStart, h.lineEnd]), [["release", "Release", 3, 1, 4]]);
+    assertEqual(found.hits.map((h) => [h.id, h.title, h.line, h.lineStart, h.lineEnd, h.outside]), [["release", "Release", 3, 3, 3, true]],
+      "with the lines of its own text, not the root's, which are the whole file");
     const preamble = doc({ body: "    A preamble on fsync.\n\n    # Part @part\n    {\n        Other words.\n    }" });
+    const split = doc({ body: "    First lines,\n\n    two of them.\n\n    # Part @part\n    {\n        Other words.\n    }\n\n    A closing word on fsync." });
+    const [first, last] = ["lines", "fsync"].map((q) => kb.rankSections([{ path: "/p/s.sdoc", text: split }], q).hits[0]);
+    assertEqual([first.lineStart, first.lineEnd], [lineIn(split, "First lines"), lineIn(split, "two of them")], "up to the section that cuts it");
+    assertEqual([last.lineStart, last.lineEnd], [lineIn(split, "A closing"), lineIn(split, "A closing")], "the stretch the hit is in");
     assertEqual(kb.rankSections([{ path: "/p/x.sdoc", text: preamble }], "fsync").hits.map((h) => h.id), ["doc"]);
     assertEqual(kb.rankSections([{ path: "/p/x.sdoc", text: preamble }], "words").hits.map((h) => h.id), ["part"], "a section's text is its own");
     assertEqual(kb.rankSections([{ path: "/p/x.sdoc", text: preamble }], "doc").hits, [], "the root's heading is not its text");
@@ -668,7 +680,6 @@ async function main() {
     { path: "/p/lexica/my notes.sdoc", text: doc({ id: "notes", body: "    # N @n\n    {\n        x\n    }" }) },
     { path: "/p/lexica/sub/enc.sdoc", text: doc({ id: "enc", body: "    # E @e\n    {\n        [x](../my%20notes.sdoc#n)\n    }" }) }
   ];
-  const lineIn = (text, mark) => text.split("\n").findIndex((l) => l.includes(mark)) + 1;
   const where = (h) => h.section ? h.section.id : h.signpost ? "@" + h.signpost : null;
 
   await test("backlinksTexts finds a section's links from other files and its references in its own", () => {
@@ -1194,6 +1205,38 @@ async function main() {
     assertEqual(await handlers.afterRead(io, state, { filePath: "/p/lexica/big.sdoc", cwd: "/p" }), null);
   });
 
+  await test("a file is read again only while there is something left to show of it, and parsed again only when its text changes", async () => {
+    const io = statIo({ "/p/lexica/a.sdoc": GUIDED });
+    const state = handlers.createState();
+    const read = (limit) => handlers.afterRead(io, state, { filePath: "/p/lexica/a.sdoc", limit, cwd: "/p" });
+    await read();
+    const parse = state.parsed.get("/p/lexica/a.sdoc").doc;
+    const reads = io.counts.reads;
+    await read(10);
+    assertEqual(io.counts.reads, reads, "its guides are all shown: not opened again");
+    const held = () => state.parsed.get("/p/lexica/a.sdoc").doc;
+    await handlers.runTool(io, "read", { file_path: "lexica/a.sdoc", ids: ["intro", "details", "deeper"] }, { cwd: "/p", state });
+    await handlers.runTool(io, "search", { query: "brace" }, { cwd: "/p", state });
+    const { snapshot } = await handlers.beforeEdit(io, state, { filePath: "/p/lexica/a.sdoc", cwd: "/p" });
+    assert(held() === parse, "one parse for the Read, the tools and the edit's check before");
+    io.write("/p/lexica/a.sdoc", GUIDED.replace("Hello", "Hi"));
+    await handlers.afterEdit(io, { filePath: "/p/lexica/a.sdoc", snapshot, cwd: "/p", state });
+    const after = held();
+    assert(after !== parse, "the edit's text is another");
+    await handlers.beforeEdit(io, state, { filePath: "/p/lexica/a.sdoc", cwd: "/p" });
+    assert(held() === after, "and the next edit's check before reuses it");
+  });
+
+  await test("a parse checked again still looks for the linked files: one gone since is not laid to the next edit", async () => {
+    const io = memoryIo({ "/p/a.sdoc": doc({ body: "    See [x](x.sdoc)." }), "/p/x.sdoc": PLAIN });
+    const state = handlers.createState();
+    assertEqual((await handlers.beforeEdit(io, state, { filePath: "/p/a.sdoc", cwd: "/p" })).snapshot, []);
+    delete io.store["/p/x.sdoc"];
+    const { snapshot } = await handlers.beforeEdit(io, state, { filePath: "/p/a.sdoc", cwd: "/p" });
+    assertEqual(snapshot.map((f) => f.type), ["broken-link"]);
+    assertEqual(await handlers.afterEdit(io, { filePath: "/p/a.sdoc", snapshot, cwd: "/p", state }), "a.sdoc checked after the edit: no new findings, 1 finding left.");
+  });
+
   await test("a Read of a missing file adds nothing", async () => {
     assertEqual(await handlers.afterRead(tree, handlers.createState(), { filePath: "/p/none.sdoc", cwd: "/p" }), null);
   });
@@ -1255,7 +1298,7 @@ async function main() {
     assert((await handlers.beforeEdit(io, other, { filePath: "/p/lexica/a.sdoc", cwd: "/p" })).guide, "per agent: another agent's Read is not this one's");
   });
 
-  await test("the read tool, or search with read: true, showing the editing guide counts too; a section without it does not", async () => {
+  await test("the read tool showing the editing guide counts too; a section without it, or a search hit, does not", async () => {
     const io = memoryIo({ "/p/lexica/a.sdoc": GUIDED });
     const byId = handlers.createState();
     await handlers.runTool(io, "read", { file_path: "lexica/a.sdoc", ids: ["intro"] }, { cwd: "/p", state: byId });
@@ -1266,8 +1309,9 @@ async function main() {
     const flat = "# Notes @notes\n{\n    @editing-guide {\n        Keep it short.\n    }\n\n    Loose words on fsync.\n}\n";
     const io2 = memoryIo({ "/p/lexica/n.sdoc": flat });
     const searched = handlers.createState();
-    await handlers.runTool(io2, "search", { query: "fsync", read: true }, { cwd: "/p", state: searched });
-    assert(!(await handlers.beforeEdit(io2, searched, { filePath: "/p/lexica/n.sdoc", cwd: "/p" })).guide, "a search hit shown whole, the guide in it");
+    const { text } = await handlers.runTool(io2, "search", { query: "fsync", read: true }, { cwd: "/p", state: searched });
+    assert(text.includes("Loose words on fsync.") && !text.includes("Keep it short."), "a hit outside any section is its own text, not the file: " + text);
+    assert((await handlers.beforeEdit(io2, searched, { filePath: "/p/lexica/n.sdoc", cwd: "/p" })).guide, "so the guide is still to show");
   });
 
   await test("a file with no editing guide, or a new file, has no guide to give", async () => {
@@ -1748,6 +1792,27 @@ async function main() {
     }
   });
 
+  await test("the state is written one write at a time, the newest last, and again after a write that failed", async () => {
+    let value = { n: 0 };
+    const stored = [];
+    const writer = handlers.stateWriter(() => value);
+    const slow = (ms) => async (v) => { await new Promise((resolve) => setTimeout(resolve, ms)); stored.push(v.n); };
+    await writer.keep(slow(0));
+    assertEqual(stored, [], "nothing has changed: nothing to write");
+    value = { n: 1 };
+    const first = writer.keep(slow(20));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    value = { n: 2 };
+    await Promise.all([first, writer.keep(slow(0))]);
+    assertEqual(stored, [1, 2], "the quick write waits for the slow one");
+    value = { n: 3 };
+    await writer.keep(async () => { throw new Error("full"); });
+    await writer.keep(slow(0));
+    assertEqual(stored, [1, 2, 3], "a failed write does not count as made");
+    await writer.keep(slow(0));
+    assertEqual(stored.length, 3);
+  });
+
   await test("the opening is told by its whole content, not its first words", () => {
     const head = "<claude-md> the same project instructions </claude-md> ".repeat(50);
     assert(handlers.openingOf([user(head + "first prompt")]) !== handlers.openingOf([user(head + "summary")]));
@@ -1885,6 +1950,18 @@ async function main() {
     assert(shownSection("Parent").test(text) && !shownSection("Child").test(text), text);
   });
 
+  await test("search's read: true shows the text outside any section alone, so the sections after it still show", async () => {
+    const text = doc({ id: "n", body: "    Widget widget widget, in short.\n\n    # Part @part\n    {\n        One widget here.\n    }\n\n    # Rest @rest\n    {\n        Nothing on it.\n    }" });
+    const io = memoryIo({ "/p/lexica/n.sdoc": text });
+    const shown = (await handlers.runTool(io, "search", { query: "widget", read: true }, { cwd: "/p" })).text;
+    assert(shown.startsWith("lexica/n.sdoc:") && /^\S+ @n /.test(shown), "the preamble ranks first: " + shown);
+    assert(shown.includes(`lexica/n.sdoc L${lineIn(text, "Widget widget")}-${lineIn(text, "Widget widget")} — Doc`), shown);
+    assert(shownSection("Part").test(shown) && !shown.includes("Nothing on it."), "not the whole file, and the next hit is not taken as shown");
+    const long = doc({ id: "l", body: `    Widget ${"and more words ".repeat(600)}\n\n    # Part @part\n    {\n        x\n    }` });
+    const cut = (await handlers.runTool(memoryIo({ "/p/lexica/l.sdoc": long }), "search", { query: "widget", read: true }, { cwd: "/p" })).text;
+    assert(/^- lexica\/l\.sdoc \(L\d+-\d+\): not included, .*; Read with offset and limit reads those lines\.$/m.test(cut), "its id would read the whole file: " + cut.slice(-200));
+  });
+
   await test("search's read: true stays within its budget, naming each section that does not fit, never cutting one", async () => {
     const part = (i) => `    # Part ${i} @part-${i}\n    {\n        Target ${"filler words here. ".repeat(100)}\n    }`;
     const io = memoryIo({
@@ -1927,6 +2004,15 @@ async function main() {
     const again = (await handlers.runTool(tree, "outline", { file_path: "lexica/a.sdoc", file_paths: ["lexica/a.sdoc"] }, ctx)).text;
     assert(!again.includes("Reading guide:"), "once per file");
     assertEqual(again.split("lexica/a.sdoc @guided").length - 1, 1, "a file named twice is outlined once");
+  });
+
+  await test("outline and check report a file they cannot read in its place and answer the rest; none readable is an error", async () => {
+    const { text } = await run("outline", { file_paths: ["lexica/a.sdoc", "lexica/typo.sdoc", "lexica/sub/b.sdoc"] });
+    const parts = text.split("\n\n");
+    assert(parts[0].startsWith("lexica/a.sdoc @guided") && parts[1] === "No such file: lexica/typo.sdoc" && parts[2].startsWith("lexica/sub/b.sdoc @other"), text);
+    const checked = (await run("check", { file_paths: ["nope.sdoc", "lexica/sub/b.sdoc"] })).text;
+    assertEqual(checked, "No such file: nope.sdoc\nlexica/sub/b.sdoc: no findings");
+    assertEqual((await run("check", { file_paths: ["x.sdoc", "y.sdoc"] })).error, "No such file: x.sdoc\nNo such file: y.sdoc");
   });
 
   await test("outline outlines at most 20 files, says how many it left, and needs file_path or file_paths", async () => {
@@ -1974,6 +2060,18 @@ async function main() {
     assertEqual((await backlinks({ file_path: "lexica/sub/from.sdoc", id: "uses" })).text,
       "Nothing in lexica/ links to lexica/sub/from.sdoc @uses or the 1 section inside it (@intro).");
     assertEqual((await backlinks({ file_path: "lexica/target.sdoc#setup", paths: ["docs"] })).text, "Nothing in docs/ links to lexica/target.sdoc @setup.");
+  });
+
+  await test("on Windows, a path with \\ and one with / name the same file: backlinks finds the link, guides come once", async () => {
+    const io = memoryIo({ "C:/proj/lexica/a.sdoc": doc({ id: "a", body: "    See [b](b.sdoc#t)." }), "C:/proj/lexica/b.sdoc": doc({ id: "b", body: "    # T @t\n    {\n        x\n    }" }), "C:/proj/lexica/g.sdoc": GUIDED });
+    const ctx = { cwd: "C:\\proj", state: handlers.createState() };
+    for (const file_path of ["lexica/b.sdoc#t", "lexica\\b.sdoc#t", "C:\\proj\\lexica\\b.sdoc#t"]) {
+      const { text } = await handlers.runTool(io, "backlinks", { file_path }, ctx);
+      assert(text.startsWith("1 link to lexica/b.sdoc @t:\nlexica/a.sdoc:"), file_path + ": " + text);
+    }
+    assert((await handlers.runTool(io, "outline", { file_path: "lexica/g.sdoc" }, ctx)).text.includes("Reading guide:"));
+    const slashed = { ...io, read: (p) => io.read(p.replace(/\\/g, "/")) };
+    assertEqual(await handlers.afterRead(slashed, ctx.state, { filePath: "C:\\proj\\lexica\\g.sdoc", limit: 5, cwd: ctx.cwd }), null, "met through the tool already");
   });
 
   await test("backlinks of an unknown id answers the ids the file has, as read does", async () => {

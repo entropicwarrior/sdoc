@@ -110,7 +110,7 @@ lexica/suggestions.sdoc [doc] (324 lines, changed 3 weeks ago) — SDOC Feature 
                 `outline` answers what a file holds without reading it: each section's id, title, line range and first words, indented by depth, and which signposts the file has. The ids and line ranges it gives are what `read` and Read take next.
 
                 {[.]
-                    - `file_path`, or `file_paths` to outline up to 20 files in one call.
+                    - `file_path`, or `file_paths` to outline up to 20 files in one call. One that cannot be read says so in its place.
                     - `depth` (optional): `1` shows the top-level sections only, `2` their children too. Without it, every level.
                     - `previews` (optional): `false` leaves out the first words.
                 }
@@ -164,7 +164,7 @@ lexica/requirements.sdoc L71-76 — R4: Arbitrary Nesting Depth
                 {[.]
                     - `query`: the words to look for.
                     - `paths` (optional): the directories or files to search instead.
-                    - `read` (optional): `true` also returns the best sections whole, in rank order: up to 5, within 6,000 characters. One that does not fit is named with its line range, never cut.
+                    - `read` (optional): `true` also returns the best sections whole, in rank order: up to 5, within 6,000 characters. One that does not fit is named with its line range, never cut. A match in text outside any section shows that text alone, not the file.
                 }
 
                 With `{"query": "bare email autolink"}`:
@@ -216,7 +216,7 @@ Reading guide:
                 `check` answers whether files are well formed: their parse errors, and their signpost, reference and citation findings, one per line with its line number, as `build-doc --check` reports them. A link that leaves the project is not checked. After an edit, its result already says what the edit added or cleared (@hook-edits), so `check` is for files the agent has not just changed.
 
                 {[.]
-                    - `file_paths`: the files to check.
+                    - `file_paths`: the files to check. One that cannot be read says so in its place.
                 }
 
                 With `{"file_paths": ["lexica/impl-status.sdoc", "lexica/requirements.sdoc"]}`:
