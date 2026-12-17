@@ -3,7 +3,9 @@
 # tidewater fixture. Each case's scaffold.sh calls this one.
 #
 #   scaffold.sh full       lexica/ (from fixture/knowledge), src/, README.md
-#   scaffold.sh src-only   src/ and README.md, no lexica/
+#   scaffold.sh src-only   src/ and README.md, no lexica/ and nothing pointing to one
+#   scaffold.sh docs       six of the knowledge files under docs/, no lexica/,
+#                          with src/ and README.md pointing there
 #
 # The fixture is stored as fixture/knowledge, never as a directory named
 # lexica/: the repository's own tests and knowledge index walk for lexica/.
@@ -12,6 +14,7 @@
 # file's age is the age of the last commit touching it:
 #   lexica/glossary.sdoc, README.md                       400 days
 #   every other knowledge file, src/                      75 days
+#   (docs: every docs/ file, src/                         75 days)
 #   lexica/decisions.sdoc                                 2 days
 # The glossary is the one knowledge file no later commit touches: the freshness
 # case asks for it.
@@ -24,9 +27,32 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fixture="$here/fixture"
 mode="${1:-full}"
 
-cp -R "$fixture/src" ./src
-cp "$fixture/README.md" ./README.md
-if [ "$mode" = full ]; then
+# README.md and src/ point at the knowledge: at docs/ in docs mode, and
+# nowhere in src-only mode, whose project has none.
+place() {
+  local text
+  case "$mode" in
+    docs) text="$(cat "$1")"; printf '%s\n' "${text//lexica\//docs/}" > "$2" ;;
+    src-only) text="$(grep -v 'lexica/' "$1")"; printf '%s\n' "$text" > "$2" ;;
+    *) cp "$1" "$2" ;;
+  esac
+}
+docs_files=(architecture.sdoc decisions.sdoc requirements.sdoc faq.sdoc
+            runbooks/wal-recovery.sdoc design/wal-notes.sdoc)
+
+mkdir -p src
+place "$fixture/src/wal.go" src/wal.go
+place "$fixture/README.md" README.md
+if [ "$mode" = docs ]; then
+  later=()
+  for f in "${docs_files[@]}"; do
+    mkdir -p "docs/$(dirname "$f")"
+    cp "$fixture/knowledge/$f" "docs/$f"
+    later+=("docs/$f")
+  done
+  later+=(src/wal.go)
+  latest=()
+elif [ "$mode" = full ]; then
   cp -R "$fixture/knowledge" ./lexica
   later=()
   while IFS= read -r f; do later+=("$f"); done < <(
@@ -61,7 +87,8 @@ restore() {
   for f in "$@"; do
     case "$f" in
       lexica/*) cp "$fixture/knowledge/${f#lexica/}" "$f" ;;
-      *) cp "$fixture/$f" "$f" ;;
+      docs/*) cp "$fixture/knowledge/${f#docs/}" "$f" ;;
+      *) place "$fixture/$f" "$f" ;;
     esac
   done
   git_ add -- "$@"

@@ -4,7 +4,7 @@ tags: [read]
 plugins: ["../../../../plugins/sdoc-lexica"]
 max_turns: 12
 timeout_seconds: 300
-allowed_tools: [Read, Glob, Grep, Skill, Agent, "mcp__sdoc-lexica__*"]
+allowed_tools: [Read, Glob, Grep, Bash, Skill, Agent, "mcp__sdoc-lexica__*"]
 ---
 
 What does requirement R4 ask for, and what in the design is supposed to make it achievable? Cite the file and section for each point you make.

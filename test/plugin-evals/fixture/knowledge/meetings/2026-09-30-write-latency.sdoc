@@ -1,0 +1,55 @@
+# Write Latency Review, 2026-09-30 @write-latency-review
+{
+    @meta {
+        type: doc
+
+        sdoc-version: 0.2
+    }
+
+    @about {
+        Minutes of the review of write latency held on 2026-09-30, after an application on network block storage reported write latency above its budget: what was measured, the options discussed and what was agreed. Read it for the reasoning behind the outcome; the architecture and the decisions log hold what is in force.
+    }
+
+    # Attendees @attendees
+    {
+        Priya (storage engine), Tomás (replication), Lena (operations), Kofi (chair).
+    }
+
+    # What Was Reported @reported
+    {
+        An application writing to network block storage saw a write p99 of 9 ms while compaction ran, against the 5 ms of [R5](../requirements.sdoc#r5). Its `tidewater_wal_fsync_seconds` p99 was 6 ms, against under 1 ms on the reference host.
+    }
+
+    # Options Discussed @options
+    {
+        {[.]
+            - **Fsync more often, in smaller groups.** Priya proposed fsyncing every 32 KiB or 10 ms instead of the policy in [Write-Ahead Log](../architecture.sdoc#write-ahead-log), so that each fsync has less to write and a grouped write waits less for it.
+            - **Lower `CompactionRate` on network storage.** Lena pointed out that the fsyncs queue behind compaction's writes on the same volume, and that a lower rate leaves them more of the volume's bandwidth.
+            - **io_uring for log writes.** Already proposed as [D-0009](../decisions.sdoc#d-0009); left out of this review.
+        }
+    }
+
+    # Measurements @measurements
+    {
+        Priya ran the write benchmark on a single, unreplicated node, with both fsync policies, on the reference host and on network block storage, during compaction:
+
+        {[table]
+            Policy | Host | Write p99 | Sustained writes
+            64 KiB or 20 ms | Reference host | 2.1 ms | 236,000 per second
+            32 KiB or 10 ms | Reference host | 2.0 ms | 171,000 per second
+            64 KiB or 20 ms | Network storage | 9.0 ms | 128,000 per second
+            32 KiB or 10 ms | Network storage | 7.2 ms | 94,000 per second
+        }
+
+        With half the CompactionRate on network storage and the current policy, the write p99 fell to 4.6 ms.
+    }
+
+    # Outcome @outcome
+    {
+        Agreed: the fsync policy stays as it is. The smaller groups cost about a quarter of the sustained write rate, which puts the reference host below the 200,000 writes per second of [R3](../requirements.sdoc#r3), and they did not bring network storage within budget. Lowering `CompactionRate` did, and needs no change to the design, so no decision was recorded.
+
+        {[.]
+            - [x] Kofi: reply to the reporting team with the `CompactionRate` workaround
+        }
+    }
+}

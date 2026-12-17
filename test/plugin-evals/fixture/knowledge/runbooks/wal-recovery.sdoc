@@ -87,7 +87,7 @@
 
     # Truncation @truncation
     {
-        A `wal segment truncated` line after a power loss or a host crash is expected. The block being written was torn, as [Power Loss and Torn Writes](../architecture.sdoc#torn-writes) describes, and the database opened with every record before the tear. No acknowledged write made with `Sync: true` is ever in the discarded bytes, and nothing needs doing.
+        A `wal segment truncated` line after a power loss or a host crash is expected. The block being written was torn, as [Power Loss and Torn Writes](../architecture.sdoc#torn-writes) describes, and the database opened with every record before the tear. Writes made without `Sync: true` in the last 64 KiB or 20 ms before the power loss may be gone, which the fsync policy allows. No acknowledged write made with `Sync: true` is ever in the discarded bytes, and nothing needs doing.
 
         It needs a closer look when:
 

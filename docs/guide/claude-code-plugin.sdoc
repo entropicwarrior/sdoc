@@ -625,7 +625,7 @@ claude --plugin-dir plugins/sdoc-lexica
         {
             The tests show what the plugin does; the evals show whether it helps, by the goals (@plugin-goals). Each case is a task the agent carries out in a small project with a `lexica/` directory, run with the plugin and without it. Accuracy is the graders' score, each grader checking an outcome (the answer, the files it edited) the same way in both runs; speed is the wall time of a run; tokens are counted from its trace in three kinds, input at full price, input re-read from the prompt cache (about a tenth of the price) and output, with the run's price beside them. `compare.js` reports them per case and for the suite.
 
-            The project's knowledge is 23 files, 5,818 lines, among them a 2,718-line format specification and documents that are out of date and say so, whose old values a text search finds next to the current ones. Each case is a directory under `test/plugin-evals/evals/`, and `compare.js` reports it by that name:
+            The project's knowledge is 24 files, 5,889 lines, among them a 2,718-line format specification, documents that are out of date and say so, whose old values a text search finds next to the current ones, and places where it has drifted without saying so. Each case is a directory under `test/plugin-evals/evals/`, and `compare.js` reports it by that name:
 
             {[table]
                 Case | Task
@@ -634,9 +634,12 @@ claude --plugin-dir plugins/sdoc-lexica
                 `cross-file-citation` | Cite a requirement in one file and the design that meets it in another
                 `partial-words` | Answer a question that shares few words with the section that answers it
                 `backlinks-before-change` | Find everything that links to a section, where other files only mention its topic
-                `rename-id-fix-links` | Rename a section id and fix every link to it, leaving a look-alike id alone
+                `rename-id-fix-links` | Rename a section id, which leaves fixing what points at it implied, a code comment included, and a look-alike id alone
                 `record-decision` | Add a decision the way the file's editing guide says, superseding an older one
                 `create-sdoc-file` | Create a well-formed `.sdoc` file
+                `update-docs-no-lexica` | Bring a changed figure into every document that states it, in a project with a few `.sdoc` files under `docs/` and no `lexica/`
+                `stale-default` | Give what a default leads to, when an accepted decision changed it and the architecture was not updated
+                `no-answer-in-docs` | Answer a question the knowledge does not answer, with figures about other things nearby, without inventing one
                 `freshness` | Tell which knowledge file has gone longest without a change, from git history alone
                 `delegate-research` | Hand a research question to a subagent
                 `no-lexica-quiet` | Answer a question about code in a project with no `lexica/`, where the plugin stays out of the way

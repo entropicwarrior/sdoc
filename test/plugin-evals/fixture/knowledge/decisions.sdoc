@@ -173,5 +173,16 @@
 
             **Decision:** Rejected. Per-block filters made every point read consult the index first and doubled the filter memory for the same false-positive rate, and the cold-cache cost they address is already bounded, since a table's filter block is pinned in memory for the life of the table. Filters stay one per table. See [Bloom Filters](architecture.sdoc#bloom-filters).
         }
+
+        # D-0013: Twelve Bits per Key for Bloom Filters @d-0013
+        {
+            **Status:** Accepted
+
+            **Date:** 2026-11-03
+
+            **Context:** Point reads for absent keys are most of the traffic in two of the largest deployments. At the default of 10 bits per key, about 1 percent of them still read a data block from each table whose filter fails to rule the key out, which on a cold cache is a third of the disk reads of those workloads. Twelve bits per key cut the false positives about threefold, for a quarter of a byte more per key: about 0.5 GB more filter memory for 2 billion keys.
+
+            **Decision:** `BloomBitsPerKey` defaults to 12 instead of 10. A table keeps the setting it was built with, so the false-positive rate falls as compaction rewrites the older tables. See [Bloom Filters](architecture.sdoc#bloom-filters) and [Memory](components/bloom-filters.sdoc#filter-memory).
+        }
     }
 }

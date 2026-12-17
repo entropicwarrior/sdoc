@@ -32,7 +32,7 @@
 
         # Is a write durable when Put returns? @faq-durable-put
         {
-            It depends on `Sync`. A write made with `Sync: true` returns only after the log has been fsynced, and survives a power loss, as [R1](requirements.sdoc#r1) requires. A write without it is acknowledged once it is in the operating system's page cache: it survives a crash of the process, but a power loss can take it if it falls within the log's fsync window. The policy and its thresholds are in [Write-Ahead Log](architecture.sdoc#write-ahead-log).
+            It depends on `Sync`. A write made with `Sync: true` returns only after the log has been fsynced, and survives a power loss, as [R1](requirements.sdoc#r1) requires. A write without it is acknowledged once it is in the operating system's page cache: it survives a crash of the process, but a power loss can take it if it falls within the log's fsync window, at most the last 64 KiB or 20 ms of writes. The policy and its thresholds are in [Write-Ahead Log](architecture.sdoc#write-ahead-log).
         }
 
         # Does tidewater have transactions? @faq-transactions
@@ -61,6 +61,11 @@
         # Why does the database use more disk than my data? @faq-disk-use
         {
             Because compaction rewrites data in the background, keeps old tables until no reader needs them, and needs room for its output before it starts. Overwritten values and deleted keys also stay on disk until compaction reaches them, and a snapshot or an iterator left open keeps old versions alive. [Disk](operations/capacity.sdoc#disk-sizing) explains how to size a volume for all of it.
+        }
+
+        # How is a release made? @faq-release
+        {
+            From a release branch: run `make stress` on the reference host, tag the release commit with `git tag vX.Y.Z`, and run `make release`, which builds the module archive and uploads the release notes. [Releasing Tidewater](skills/release.sdoc) has the details.
         }
 
         # Why do writes sometimes stall? @faq-write-stalls

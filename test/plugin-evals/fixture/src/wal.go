@@ -39,6 +39,7 @@ func Open(dir string) (*Log, error) {
 //
 // TODO: group concurrent writers into one write.
 // TODO: apply the fsync policy; for now nothing is fsynced unless sync is set.
+// The policy is in lexica/architecture.sdoc#write-ahead-log.
 // TODO: rotate to a new segment when this one is full.
 func (l *Log) Append(payload []byte, sync bool) (uint64, error) {
 	l.mu.Lock()
