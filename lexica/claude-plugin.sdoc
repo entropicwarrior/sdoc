@@ -1,0 +1,172 @@
+# Claude Code Plugin: How It Is Built @claude-plugin
+{
+    @meta {
+        type: doc
+
+        sdoc-version: 0.2
+    }
+
+    @about {
+        How the Claude Code plugin under `plugins/claude/sdoc-lexica/` is laid out, the rules a change to it must follow, what Claude Code's plugin engine does that the code cannot show, and how the plugin is tested, evaluated and released. Read before changing the plugin, its build or its evals.
+    }
+
+    @related-resources {
+        {[table]
+            Resource | Relation
+            [Plugin guide](../docs/guide/claude-code-plugin.sdoc) | What the plugin does, its permissions and its known limitations, for whoever uses it
+            [Implementation status](impl-status.sdoc#claude-plugin-wip) | How it came to be this way, and the eval results
+            [Plugin evals](../test/claude-plugin-evals/README.md) | The cases, what they measure, and the commands to run them
+        }
+    }
+
+    @reading-guide {
+        {[table]
+            Sections | Note
+            @plugin-sources, @plugin-runtime | Before any change
+            @plugin-permissions-guard | Before adding a tool or a parameter that names a path, or a hook that reads a file
+            @plugin-engine, @plugin-project, @plugin-state | Before adding or moving a hook
+            @plugin-checks | Before a release that changes the plugin, or after a Claude Code update
+            @plugin-version | When cutting a release
+        }
+    }
+
+    # Layout @plugin-layout
+    {
+        {[table]
+            Path | Holds
+            `.claude-plugin/marketplace.json` | The marketplace, which lists the plugin by its folder
+            `plugins/claude/` | Plugins for Claude Code; one for another agent tool would have a folder beside it
+            `plugins/claude/sdoc-lexica/hooks/register.mjs` | The hooks module: binds Claude Code's events to the handlers
+            `plugins/claude/sdoc-lexica/hooks/handlers.mjs` | Everything the plugin does, written against a small io adapter, so that Node tests can drive it
+            `plugins/claude/sdoc-lexica/skills/` | The skills, each named after its folder: `skills/lexica/` is `/sdoc-lexica:lexica`, whatever `name:` says, so the two must agree
+            `plugins/claude/sdoc-lexica/lib/` | Generated ES-module copies of `src/sdoc.js` and `src/knowledge-base.js` (@plugin-sources)
+            `plugins/claude/sdoc-lexica/types/index.d.ts` | What the plugin keeps in `$.state`
+            `src/knowledge-base.js` | Discovery, outlines, section reads, ranked search, backlinks, signposts and checks over SDOC text; shared with `tools/build-doc.js`
+            `tools/build-claude-plugin.js` | Writes `lib/`, and checks the version at a release
+            `test/test-claude-plugin.js` | The tests (@plugin-checks)
+            `test/claude-plugin-evals/` | The evals. Under `test/`, so never shipped
+        }
+    }
+
+    # Sources and Generated Files @plugin-sources
+    {
+        {[.]
+            - **Edit the sources, never `lib/`.** After changing `src/sdoc.js` or `src/knowledge-base.js`, run `npm run build:claude-plugin` and commit what it writes: a marketplace install runs no build step. `npm test` fails while a generated file is stale.
+            - **The authoring guide is a symbolic link,** from `skills/authoring/reference/` to `docs/reference/sdoc-authoring.sdoc`, so there is nothing to rebuild. An install copies the file in the link's place (checked on 2.1.349, from a git marketplace). Two ways it can go missing: a sparse checkout without `docs/reference`, which is why the install command names it, and a Windows checkout without symbolic links, where Git leaves a small file holding the link's target. The second has not been tested.
+            - **`.gitattributes` keeps every checkout on LF.** The generated files are compared and hashed byte for byte.
+        }
+    }
+
+    # Runtime @plugin-runtime
+    {
+        {[.]
+            - **Nothing the hooks module loads may use Node.** No `require`, `fs`, `path` or `process`: Claude Code runs the module in a runtime of its own, without them. Files are reached through `$.fs`, in `register.mjs` only. `src/sdoc.js` and `src/knowledge-base.js` must stay that way too, and must run as ES modules (strict mode).
+            - **Call each `$` noun where it is written:** `$.store.get(key)`, never `$.store` passed as a value, which `claude plugin validate` refuses. `ioOf` in `register.mjs` spells out every call for that reason. A `$` may only be passed to a function declared at the top of the module.
+            - **Every path is normalised to `/`** (`normalizePath` in `src/knowledge-base.js`), so that one from a Windows Read, with `\\`, equals the same one from a link.
+            - **One parse per text.** A function of `src/knowledge-base.js` that takes a document takes its parse as well (`parseDoc`), and the handlers take theirs from the conversation's cache (`parseOf`).
+            - **The `.sdoc` hooks run in every project, the tools only where there was an `.sdoc` file when the session started.** What a hook adds must not name a tool that is not registered: `hasTools` says whether they are.
+            - **Edits go through Bash as often as through Edit** (`sed -i`, a Python script), so whatever an edit gets, a Bash change must get too.
+            - **Every action is noted through `io.log`:** always in the debug log, and in the session with the `verbose` option, unless the note is `quiet` because the session shows it already.
+        }
+    }
+
+    # The Permission Guard @plugin-permissions-guard
+    {
+        A tool call the plugin answers itself never reaches Claude Code's permission check, which runs beneath `next(e)`. `consent()` in `handlers.mjs` puts the question to that check instead (`$.tool.check`): the tool, then every path the call names, as written and where it leads through links.
+
+        {[table]
+            The check answers | For a path inside the project or the plugin | Elsewhere
+            deny | Refused | Refused
+            it fails, or gives no verdict | Refused | Refused
+            ask, from a rule or another plugin | The person is asked | The person is asked
+            ask, the mode's default | Answered | The person is asked
+            allow | Answered | Answered
+        }
+
+        {[.]
+            - **A new tool** lists its paths in `toolPaths`, and a parameter that names a directory gets the kind `dir` in `toolRequests`.
+            - **A file read without being named** (a walk, a guide's linked sections, a file an edit touches) goes through `readBarred`, or `withoutBarred` for a walk. There is no one to ask about it, so it is left out on a deny, on a rule's ask and on a failed check alike, until the person allows it.
+            - **A directory is checked with Read, not Glob.** A session may have no Glob, and a check of a tool the session lacks throws. A Read rule holds for a directory as for what is under it (both checked on 2.1.349).
+            - **What was allowed keeps its kind.** A directory allows the `.sdoc` files under it, as the question said, and no other file there (`covers`).
+        }
+    }
+
+    # What the Engine Does @plugin-engine
+    {
+        Learned from live sessions, and worth checking again after a Claude Code update: the interface is in early access.
+
+        {[.]
+            - **Some events never reach a user plugin.** Claude Code's built-in security plugin passes over its hooks on `prompt.context`, `prompt.attachment`, `session.compact`, a compaction's `session.append` and `classic.SessionStart`; the debug log says `bypassed by cc-plugin-sec-default`. So a `SessionStart` hook matching `source: "compact"`, the usual way to see a compaction, is closed to the plugin.
+            - **A compaction or a clear is inferred instead,** at `prompt.submit`: the conversation's opening message has changed. The transcript is fetched to see it only when `$.session.usage()`, which costs nothing, shows a new `startedAt`, or a context token count that is lower, or missing as it is from a compaction to the next response. `session.start` never fires for a `/clear`.
+            - **`agent.spawn` does reach it** (the debug log says `prompt rewritten by a hook`), and the subagent brief goes there. A `tool.call` fallback briefs, at its first tool call, an agent the spawn hook did not see: a skill run in a fork raises no `agent.spawn`.
+            - **A skill cannot be hidden per project.** The listing comes as a `prompt.attachment`, which is passed over, and `paths` in the frontmatter has no effect on a plugin's skill (2.1.349: both skills are listed in a project with no `.sdoc` file). Their descriptions are therefore kept short, and the lexica one says that it serves only where the plugin's index is.
+        }
+    }
+
+    # The Project and the Gate @plugin-project
+    {
+        {[.]
+            - **The project is `$.session.root()`, never `$.session.cwd()`** (`projectOf` in `register.mjs`). `cwd()` follows a shell `cd`: after `cd lexica` the tools would find no knowledge. It serves only to resolve a Bash command's relative paths, and to find a helper agent's own worktree, inside which `root()` is still the main checkout: `projectFor` takes the nearest worktree of the same repository above `cwd()`.
+            - **What the project holds is the gate** ([What It Does](../docs/guide/claude-code-plugin.sdoc#what-it-does) has the three cases). `projectSurvey` looks for `lexica/` directories and `.sdoc` files in one walk, at `session.start`, and keeps the answer whatever it is. Without a `lexica/`, the `prompt.submit`, `agent.spawn` and fallback hooks return at once. The walk lists 32 folders at once: 2,000 took 134 ms on 2.1.349, against 550 one after the other.
+        }
+    }
+
+    # What Outlives a Reload @plugin-state
+    {
+        What the conversation was shown, the subagents briefed and what was allowed for the session go in `$.state`, never only in module variables: a reload of the module (an option changed, the plugin updated) runs `register` and `session.start` again and starts those over. `stateWriter` keeps the writes in order.
+    }
+
+    # Checking a Change @plugin-checks
+    {
+        `npm test` runs `test/test-claude-plugin.js`. It covers the generated files and manifests; that the ES-module parser builds the same tree as `src/sdoc.js` for every file in the repository; the knowledge-base functions; every handler through an in-memory file system; and the hooks module itself over a stand-in for the engine.
+
+        It cannot show the engine calling the hooks. Before a release that changes the plugin, check that by hand:
+
+        ```
+claude plugin validate plugins/claude/sdoc-lexica
+claude plugin validate .
+claude --plugin-dir plugins/claude/sdoc-lexica
+        ```
+
+        In that session, in a project with a `lexica/` directory:
+
+        {[.]
+            - ask what knowledge index the agent was given, and look for the ages in it;
+            - Read a file with a reading guide;
+            - edit a file with an editing guide (applied, the guide in its result);
+            - break a reference in an edit and look for the finding;
+            - change a file with an editing guide through Bash (`sed -i`), and look for the guide after the change;
+            - run `/compact`, and ask again what knowledge index the agent was given;
+            - have the agent start a subagent, then look in the debug log for `prompt rewritten by a hook` on the `agent.spawn` line, and for no `bypassed` there;
+            - mention `@lexica/<file>.sdoc#<id>` and ask what was attached (that section only); mention `#nope` (the whole file, and the ids it has); type `#` after a mention and look for the ids offered;
+            - with `Read(./secrets/**)` in `permissions.deny`, call `outline` on a file under `secrets/` (refused);
+            - with `Read(./lexica/private/**)` in `permissions.ask`, call `outline` on a file there (a question, naming the rule), and look for the file in `list` (left out, and counted);
+            - call a tool on a file in the project (answered, with no prompt) and on one outside it (a question: allow it once, then for the session, and deny it);
+            - under `claude -p`, call a tool on a file outside the project (refused);
+            - with `verbose` on, start a second session and look for `descriptions: N of N knowledge files from the cache`;
+            - with `verbose` on, watch a line appear for each of these.
+        }
+
+        Then, in a project with `.sdoc` files but no `lexica/`, look in the debug log for `behind tool search`, and ask for one section of a long file (the agent loads `outline` and `read`); in one with no `.sdoc` file, look for `no .sdoc file in this project`. `claude --debug-file <path>` logs every hook the engine ran, skipped or refused.
+    }
+
+    # Evals @plugin-evals-rules
+    {
+        The tests show what the plugin does; the evals show whether it helps, with the plugin and without it, by the goals the [plugin guide](../docs/guide/claude-code-plugin.sdoc#plugin-goals) sets: accuracy, speed and tokens, and nothing else. The [evals README](../test/claude-plugin-evals/README.md) has the cases and the commands. A change to them keeps to these rules:
+
+        {[.]
+            - A grader checks an outcome, the same way in both arms. How many files a run opened or which tools it called is a clue, never a grader.
+            - Both arms have the tools Claude Code normally has, Bash included, so every case can be passed without the plugin.
+            - A case or a threshold is never picked because the plugin wins it.
+            - A case may load only plugins under the eval's target, so the target is the repository root.
+            - A fixture is never a directory named `lexica/`: this repository's own index would take it for the repository's knowledge.
+        }
+    }
+
+    # Version and Release @plugin-version
+    {
+        Claude Code updates an installed plugin only when the version in its `plugin.json` goes up on the branch its user tracks, `main`. A change released under the old number reaches no one, with no warning. So the version is raised once, on the release branch, when the release changes the plugin; no other branch touches it.
+
+        `npm run check:claude-plugin` compares the plugin with the one on `origin/main`, the guide it links to included, and says whether the version must go up. Every pull request into `main` runs it (`.github/workflows/claude-plugin-version.yml`), since once merged a change has reached every user. Raise the last number for a fix and the middle one for a feature. The version goes in `plugin.json` only, never in the marketplace entry, and is separate from `package.json`'s.
+    }
+}

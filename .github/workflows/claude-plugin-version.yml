@@ -1,0 +1,31 @@
+name: Claude Code plugin version
+
+# Claude Code updates an installed plugin only when its version goes up on main,
+# the branch its users track (lexica/claude-plugin.sdoc, Version and Release). A
+# pull request into main is the last point where a change released under the old
+# number can be caught: once merged, it has reached everyone who installed the
+# plugin, and they will never be offered it. release.yml runs too late for this,
+# after the release is on main.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # The whole history, so that the base branch is there to compare with.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # Fails when the generated files are stale, or when the plugin (the guide
+      # it links to included) differs from main's under the same version.
+      - run: node tools/build-claude-plugin.js --release "origin/${{ github.base_ref }}"

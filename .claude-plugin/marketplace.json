@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "sdoc-lexica",
-      "source": "./plugins/sdoc-lexica",
+      "source": "./plugins/claude/sdoc-lexica",
       "description": "Read, write and navigate SDOC files and Lexica knowledge trees.",
       "category": "documentation",
       "tags": [

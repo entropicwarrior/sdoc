@@ -123,7 +123,7 @@ What it adds:
 - hooks:
   - a `lexica/` index on the first prompt;
   - a file's reading guide on its first Read;
-  - its editing guide before its first edit;
+  - its editing guide with the result of its first edit, to check the edit against;
   - the findings each edit adds.
 
 It runs inside Claude Code as a mod. For team rollout, see [the plugin guide](docs/guide/claude-code-plugin.sdoc).

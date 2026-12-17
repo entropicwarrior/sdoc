@@ -3,6 +3,7 @@
 .vscode/
 .git/
 .gitignore
+.gitattributes
 .vscodeignore
 docs/guide/
 docs/tutorials/
@@ -15,12 +16,14 @@ lexica/requirements.sdoc
 lexica/sdoc-plan.sdoc
 lexica/impl-status.sdoc
 lexica/suggestions.sdoc
+lexica/claude-plugin.sdoc
 test/
 skills/
 tools/build-slides.js
 tools/artifact-resolve-assets.js
 tools/serve_docs.py
 tools/pack-links.js
+tools/build-claude-plugin.js
 dist/
 vendor/
 themes/

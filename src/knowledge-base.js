@@ -8,8 +8,8 @@
 // a document's text, and the few that walk directories take the listing
 // function they need, so the same code runs under Node (tools/build-doc.js)
 // and inside Claude Code, where the plugin runs it as a mod with no Node at
-// all (plugins/sdoc-lexica, which carries an ES-module copy made by
-// tools/build-plugin.js).
+// all (plugins/claude/sdoc-lexica, which carries an ES-module copy made by
+// tools/build-claude-plugin.js).
 
 const {
   parseSdoc,

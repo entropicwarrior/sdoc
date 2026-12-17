@@ -2,6 +2,7 @@
 .claude/**
 .vscode/**
 .gitignore
+.gitattributes
 .git/**
 .git-backup/**
 AGENTS.md
