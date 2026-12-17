@@ -2024,15 +2024,10 @@ async function main() {
     assertEqual((await run("outline", {})).error, "Missing file_path: pass file_path or file_paths.");
   });
 
-  await test("the guard checks outline's files, and backlinks' file and paths", () => {
-    const roots = ["/p"];
-    assertEqual(handlers.toolPaths("outline", { file_path: "a.sdoc", file_paths: ["b.sdoc"] }, "/p"), ["/p/a.sdoc", "/p/b.sdoc"]);
-    assert(handlers.isWithin("outline", { file_paths: ["lexica/a.sdoc"] }, "/p", roots));
-    assert(!handlers.isWithin("outline", { file_path: "lexica/a.sdoc", file_paths: ["/etc/x.sdoc"] }, "/p", roots));
-    assertEqual(handlers.toolPaths("backlinks", { file_path: "lexica/a.sdoc#intro", paths: ["docs"] }, "/p"), ["/p/lexica/a.sdoc", "/p/docs"]);
-    assert(handlers.isWithin("backlinks", { file_path: "lexica/a.sdoc#intro" }, "/p", roots));
-    assert(!handlers.isWithin("backlinks", { file_path: "../x.sdoc#a" }, "/p", roots));
-    assert(!handlers.isWithin("backlinks", { file_path: "lexica/a.sdoc", paths: ["/"] }, "/p", roots));
+  await test("a call is checked on every file it names: outline's, and backlinks' file and paths", () => {
+    const paths = (name, input) => handlers.toolRequests(name, input, "/p").map((r) => r.path);
+    assertEqual(paths("outline", { file_path: "a.sdoc", file_paths: ["b.sdoc", "/etc/x.sdoc"] }), ["/p/a.sdoc", "/p/b.sdoc", "/etc/x.sdoc"]);
+    assertEqual(paths("backlinks", { file_path: "../x.sdoc#intro", paths: ["docs", "/"] }), ["/x.sdoc", "/p/docs", "/"], "the file, without the section");
   });
 
   const linkedIo = memoryIo({
@@ -2170,17 +2165,6 @@ async function main() {
     assert((await run("outline", { file_path: "nope.sdoc" })).error.includes("No such file"));
     const { error } = await handlers.runTool(memoryIo({}), "list", {}, { cwd: "/q" });
     assert(error && error.includes("No lexica/"), error);
-  });
-
-  await test("a tool call is answered only when every path it names is inside a root", () => {
-    const roots = ["/p", "/plugin"];
-    assert(handlers.isWithin("outline", { file_path: "lexica/a.sdoc" }, "/p", roots));
-    assert(handlers.isWithin("read", { file_path: "/plugin/skills/authoring/reference/sdoc-authoring.sdoc" }, "/p", roots));
-    assert(handlers.isWithin("list", {}, "/p", roots));
-    assert(!handlers.isWithin("outline", { file_path: "../etc/x.sdoc" }, "/p", roots));
-    assert(!handlers.isWithin("check", { file_paths: ["a.sdoc", "/etc/b.sdoc"] }, "/p", roots));
-    assert(!handlers.isWithin("search", { query: "x", paths: ["/"] }, "/p", roots));
-    assert(!handlers.isWithin("delete", { file_path: "a.sdoc" }, "/p", roots));
   });
 
   // ============================================================

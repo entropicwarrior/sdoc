@@ -20,7 +20,7 @@ import {
   inferType,
   extractAbout,
   collectPlainText,
-  listSections,
+  firstParagraphPreview,
   getDocumentScope,
   slugify,
   RESERVED_SCOPE_IDS,
@@ -32,7 +32,8 @@ import {
   validateRefs,
   validateCitations,
   collectInlineRefs,
-  hasUrlScheme
+  hasUrlScheme,
+  hrefCandidates
 } from "./sdoc.mjs";
 
 // The directory name every Lexica knowledge tree uses.
@@ -264,9 +265,9 @@ function describeText(doc, filePath) {
   };
 }
 
-// The headed scopes in document order with their depth, walked exactly as
-// listSections walks them (from the root's children, skipping @meta and the
-// signposts with everything inside them), so the two line up index for index.
+// The headed scopes in document order with their depth, from the root's
+// children, skipping @meta and the signposts with everything inside them: the
+// sections listSections lists (a test holds the two to the same).
 function sectionNodes(nodes) {
   const result = [];
   function walk(list, depth) {
@@ -282,20 +283,21 @@ function sectionNodes(nodes) {
   return result;
 }
 
-// Each section of a document with its id, title, depth, line range and
-// preview, plus which signposts the document has.
+// How a section is named and where it is: { id, derivedId, title, lineStart,
+// lineEnd }, derivedId being its title slug.
+function describeSection(node) {
+  return { id: node.id || null, derivedId: slugify(node.title || ""), title: node.title, lineStart: node.lineStart, lineEnd: node.lineEnd };
+}
+
+// The most characters of a section's first paragraph an outline shows.
+const PREVIEW_CHARS = 100;
+
+// Each section of a document (describeSection) with its depth and preview,
+// plus which signposts the document has.
 function outlineText(doc, filePath) {
   const { text, nodes } = parseDoc(doc);
-  const listed = listSections(nodes);
-  const sections = sectionNodes(nodes).map(({ node, depth }, i) => ({
-    id: node.id || null,
-    derivedId: listed[i] ? listed[i].derivedId : null,
-    title: node.title,
-    depth,
-    lineStart: node.lineStart,
-    lineEnd: node.lineEnd,
-    preview: listed[i] ? listed[i].preview : ""
-  }));
+  const sections = sectionNodes(nodes).map(({ node, depth }) => (
+    { ...describeSection(node), depth, preview: firstParagraphPreview(node.children || [], PREVIEW_CHARS) }));
   const root = getDocumentScope(nodes);
   return {
     path: filePath,
@@ -323,8 +325,8 @@ function scopeNamed(nodes, id) {
   if (exact) return exact.node;
   const lower = wanted.toLowerCase();
   if (own && own.title && slugify(own.title).toLowerCase() === lower) return own;
-  const index = listSections(nodes).findIndex((s) => s.derivedId.toLowerCase() === lower);
-  return index >= 0 && walked[index] ? walked[index].node : null;
+  const bySlug = walked.find(({ node }) => describeSection(node).derivedId.toLowerCase() === lower);
+  return bySlug ? bySlug.node : null;
 }
 
 // One section as written: { title, id, lineStart, lineEnd, whole, source },
@@ -653,13 +655,9 @@ function searchUnits(docs) {
     }
     const root = rootUnit(filePath, nodes, lines);
     if (root) units.push(root);
-    const listed = listSections(nodes);
-    sectionNodes(nodes).forEach(({ node }, i) => {
-      units.push({
-        path: filePath, id: node.id || null, derivedId: listed[i] ? listed[i].derivedId : null, title: node.title,
-        lineStart: node.lineStart, lineEnd: node.lineEnd, lines: ownLines(lines, node)
-      });
-    });
+    for (const { node } of sectionNodes(nodes)) {
+      units.push({ path: filePath, ...describeSection(node), lines: ownLines(lines, node) });
+    }
   }
   return units;
 }
@@ -730,16 +728,10 @@ async function rankFiles(query, dirs, io, { cache, ...options } = {}) {
 
 // --- Backlinks ---
 
-// The absolute paths a link's file part may name, from dir: as written, then
-// percent-decoded when that differs, as src/href-path.js tries them for
-// build-doc --check. A literal % in a name leaves the first alone.
+// The absolute paths a link's file part may name, from dir, in the order to
+// try them (hrefCandidates).
 function hrefPaths(dir, file) {
-  const paths = [joinPath(dir, file)];
-  try {
-    const decoded = decodeURIComponent(file);
-    if (decoded !== file) paths.push(joinPath(dir, decoded));
-  } catch { /* a literal %: as written only */ }
-  return paths;
+  return hrefCandidates(file).map((candidate) => joinPath(dir, candidate));
 }
 
 // The file and fragment a link's href names, as candidate absolute paths
@@ -764,10 +756,7 @@ function escapeRegExp(text) {
 // section (the last in document order that holds it), else the signpost (or
 // @meta) that holds it, else neither, the file itself.
 function placesIn(nodes) {
-  const listed = listSections(nodes);
-  const sections = sectionNodes(nodes).map(({ node }, i) => ({
-    id: node.id || null, derivedId: listed[i] ? listed[i].derivedId : null, title: node.title, lineStart: node.lineStart, lineEnd: node.lineEnd
-  }));
+  const sections = sectionNodes(nodes).map(({ node }) => describeSection(node));
   const reserved = reservedScopes(nodes);
   return (line) => {
     const holds = (s) => line >= s.lineStart && line <= s.lineEnd;
@@ -806,13 +795,8 @@ function backlinksTexts(docs, targetPath, { id, exact = false } = {}) {
   if (id && !wanted) return null;
   const whole = wanted && wanted === getDocumentScope(targetNodes);
   const walked = sectionNodes(targetNodes);
-  const listed = listSections(targetNodes);
-  const described = (node) => {
-    const i = walked.findIndex((w) => w.node === node);
-    return { id: node.id || null, derivedId: listed[i] ? listed[i].derivedId : slugify(node.title || ""), title: node.title, lineStart: node.lineStart, lineEnd: node.lineEnd };
-  };
   const isInside = (node) => !whole && node !== wanted && node.lineStart >= wanted.lineStart && node.lineEnd <= wanted.lineEnd;
-  const subsections = wanted && !whole ? walked.filter(({ node }) => isInside(node)).map(({ node }) => described(node)) : [];
+  const subsections = wanted && !whole ? walked.filter(({ node }) => isInside(node)).map(({ node }) => describeSection(node)) : [];
   // What a fragment names: { kind, node }, kind "self" for the section
   // wanted, "inside" for one within it, else false.
   const named = new Map();
@@ -823,7 +807,7 @@ function backlinksTexts(docs, targetPath, { id, exact = false } = {}) {
     }
     return named.get(fragment);
   };
-  const insideMark = (kind, node) => (kind === "inside" ? { inside: true, to: described(node) } : {});
+  const insideMark = (kind, node) => (kind === "inside" ? { inside: true, to: describeSection(node) } : {});
   // A reference from within the section to a section inside it moves with
   // it, so it is not counted.
   const within = (line) => wanted && line >= wanted.lineStart && line <= wanted.lineEnd;
@@ -884,7 +868,7 @@ function backlinksTexts(docs, targetPath, { id, exact = false } = {}) {
   }
   hits.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line));
   const section = wanted
-    ? { id: wanted.id || null, derivedId: slugify(wanted.title || ""), title: wanted.title, lineStart: wanted.lineStart, lineEnd: wanted.lineEnd, whole: Boolean(whole), inside: subsections }
+    ? { ...describeSection(wanted), whole: Boolean(whole), inside: subsections }
     : null;
   if (!exact) return { path: target, section, hits };
   const heading = wanted ? targetDoc.text.split("\n")[wanted.lineStart - 1] : "";
@@ -1135,4 +1119,4 @@ export {
 };
 
 // The sources this lib was built from, hashed (tools/build-plugin.js).
-export const BUILD = "a330c61d8770";
+export const BUILD = "3cbf078469be";

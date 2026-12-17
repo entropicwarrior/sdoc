@@ -4017,6 +4017,22 @@ function hasUrlScheme(href) {
   return /^[a-z][a-z0-9+.-]+:/i.test(href || "");
 }
 
+// The paths a link's href may name, in the order to try them: as written,
+// then percent-decoded when that differs (%20 for a space, %28 for a
+// parenthesis), since the file system knows nothing of percent-encoding. The
+// one rule for the VS Code extension, build-doc --check and the Claude Code
+// plugin, so they agree on which links are broken.
+function hrefCandidates(filePath) {
+  const candidates = [filePath];
+  try {
+    const decoded = decodeURIComponent(filePath);
+    if (decoded !== filePath) candidates.push(decoded);
+  } catch (e) {
+    // Malformed percent sequence (e.g. a literal "%" in a filename) — raw only.
+  }
+  return candidates;
+}
+
 function resourceHrefProblem(href) {
   if (!href) return "the link has no target";
   if (href.startsWith("#")) return "it points into this document; link this document's sections from @reading-guide instead";
@@ -4813,6 +4829,7 @@ export {
   slugify,
   inferType,
   listSections,
+  firstParagraphPreview,
   extractSection,
   collectPlainText,
   extractAbout,
@@ -4835,6 +4852,7 @@ export {
   extractRelatedResources,
   resourceKind,
   hasUrlScheme,
+  hrefCandidates,
   extractReadingGuide,
   extractDataBlocks,
   KNOWN_SCOPE_TYPES,

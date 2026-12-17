@@ -1506,8 +1506,6 @@ export const TOOLS = [
   }
 ];
 
-const TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
-
 function asList(value) {
   if (value === undefined || value === null || value === "") return [];
   return (Array.isArray(value) ? value : String(value).split(",")).map((v) => String(v).trim()).filter(Boolean);
@@ -1521,12 +1519,6 @@ export function toolPaths(name, input, cwd) {
   if (name === "outline") return (input.file_path ? [String(input.file_path)] : []).concat(asList(input.file_paths)).map(resolve);
   if (name === "backlinks") return (input.file_path ? [fileAndId(input.file_path).file] : []).concat(asList(input.paths)).map(resolve);
   return input.file_path ? [resolve(String(input.file_path))] : [];
-}
-
-// True when every path the call names lies under one of roots, as written.
-// register.mjs also checks where each path leads, through links.
-export function isWithin(name, input, cwd, roots) {
-  return TOOL_NAMES.has(name) && toolPaths(name, input, cwd).every((p) => roots.some((r) => kb.isInside(r, p)));
 }
 
 // A path that may name a section after it: "a.sdoc#intro" → { file: "a.sdoc",
