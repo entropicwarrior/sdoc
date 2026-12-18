@@ -23,3 +23,4 @@ examples/*.pptx
 
 # Plugin eval runs: reports, result JSON (npm run eval:claude-plugin)
 test/claude-plugin-evals/evals/results/
+test/claude-plugin-evals/.bin/

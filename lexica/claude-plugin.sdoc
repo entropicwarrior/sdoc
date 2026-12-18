@@ -156,7 +156,7 @@ claude --plugin-dir plugins/claude/sdoc-lexica
 
         {[.]
             - A grader checks an outcome, the same way in both arms. How many files a run opened or which tools it called is a clue, never a grader.
-            - Both arms have the tools Claude Code normally has, Bash included, so every case can be passed without the plugin.
+            - Both arms have the tools Claude Code normally has, Bash and a working git included, so every case can be passed without the plugin. The eval's sandbox stops git on macOS; `run.sh` gives both arms one (the evals README says how).
             - A case or a threshold is never picked because the plugin wins it.
             - A case may load only plugins under the eval's target, so the target is the repository root.
             - A fixture is never a directory named `lexica/`: this repository's own index would take it for the repository's knowledge.

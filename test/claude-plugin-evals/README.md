@@ -52,6 +52,8 @@ test/claude-plugin-evals/
                        allowed_tools), case.yaml (scaffold_script), graders/*.md,
                        scaffold.sh (calls ../../scaffold.sh)
   evals/results/       written by each run, gitignored
+  run.sh               npm run eval:claude-plugin: claude plugin eval, with a git
+                       the sandbox lets run (.bin/, gitignored, on macOS)
   scaffold.sh          seeds a run's workspace from fixture/
   fixture/knowledge/   becomes lexica/ in the workspace (docs/, six files, for
                        update-docs-no-lexica)
@@ -71,11 +73,20 @@ there, and `no-lexica-quiet` gets none, with nothing pointing to any.
 
 ## Running
 
-`npm run eval:claude-plugin` is `claude plugin eval . --eval-dir test/claude-plugin-evals/evals`
-with `--trust-plugin --scaffold --no-publish --threshold 0 --judge-model sonnet
---allow-tools Bash Edit Write 'mcp__sdoc-lexica__*'`; add the rest after `--`. The
-target is the repository root because a case may load only plugins under the target, and
-`plugins/claude/sdoc-lexica` is outside `test/claude-plugin-evals`.
+`npm run eval:claude-plugin` runs `run.sh`, which is `claude plugin eval . --eval-dir
+test/claude-plugin-evals/evals` with `--trust-plugin --scaffold --no-publish
+--threshold 0 --judge-model sonnet --allow-tools Bash Edit Write 'mcp__sdoc-lexica__*'`;
+add the rest after `--`. The target is the repository root because a case may load
+only plugins under the target, and `plugins/claude/sdoc-lexica` is outside
+`test/claude-plugin-evals`.
+
+Every Bash command of a run goes through the eval's sandbox, which no setting
+reaches. On macOS the sandbox stops `/usr/bin/git`, xcrun's launcher, and cannot read
+the binary it launches, while the plugin's own git runs outside it: without a fix,
+only the arm with the plugin would see how old a file is. `run.sh` copies the real
+binary to `.bin/`, which the sandbox reads, and puts it first on `PATH`, which each
+run inherits. Checked on 2.1.351: without the plugin, `git log` then answers
+`freshness` in four turns, where it had decoded `.git/objects` by hand.
 
 ```
 # smoke: one case, one run, plugin arm only
