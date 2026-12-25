@@ -43,12 +43,15 @@
 
         With the preview beside the source, scrolling either one scrolls the other: the line at the top of the preview is the line at the top of the editor. Scrolling the preview moves neither the cursor nor the focus. Clicking an element in the preview jumps to its source line.
 
+        Folding follows too. Fold a section in the editor and it collapses in the preview; collapse one in the preview and the editor folds it, without moving the cursor. Sections are matched by their heading, so a fold that is not a section with a heading — a list, a code block — has no counterpart in the preview. The editor reports only what is on screen: a section folded while out of view, or by Fold All, collapses in the preview once its heading is on screen with the lines after it.
+
         # Settings
         {
             {[table]
                 Setting | Default | What it does
                 `sdoc.preview.scrollEditorWithPreview` | on | Scrolling the preview scrolls the source editor to the same place
                 `sdoc.preview.scrollPreviewWithEditor` | on | Scrolling the source editor scrolls the preview to the same place
+                `sdoc.preview.syncFolding` | on | Folding a section in the editor collapses it in the preview, and the reverse
             }
         }
 

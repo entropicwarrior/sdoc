@@ -110,10 +110,14 @@ src/                Source code
   extension.js        VS Code extension with preview and document server
   knowledge-template.js  The skeleton "New Knowledge File" writes; kept out of
                       extension.js so test-all.js can parse it
-  preview-sync.js     Scroll sync between the editor and the VS Code preview: the pure
-                      line <-> offset mapping over the blocks' data-line marks, and
-                      the webview half, serialised with toString() so the fast suite
-                      tests the code the preview runs (extension.js needs vscode)
+  preview-sync.js     Scroll and fold sync between the editor and the VS Code preview:
+                      the pure line <-> offset mapping over the blocks' data-line
+                      marks, foldChanges (which sections an editor's visible ranges
+                      say were folded), and the webview half, serialised with
+                      toString() so the fast suite tests the code the preview runs
+                      (extension.js needs vscode). VS Code folds only the focused
+                      editor, so a collapse in the preview borrows the focus for
+                      the length of the command
   href-path.js        Resolves a link href to a file on disk (raw, then percent-
                       decoded); shared by extension.js and build-doc --check
   site-template/      Shared viewer templates (index.html, viewer.css)
@@ -255,7 +259,7 @@ should be evaluated against.
 
 **Testing:**
 - No test framework — tests are plain Node scripts with assert helpers
-- Run the fast suites — no browser, about a second, 882 tests:
+- Run the fast suites — no browser, about a second, 887 tests:
   `npm test`
 - Run the browser-gated ones too (about 45 seconds, needs Chrome; each suite runs its
   browser tests one at a time, since starting them together froze the machine — one
@@ -271,7 +275,7 @@ should be evaluated against.
   makes comes from `tempDir()` (test/tempdir.js), which removes it on exit
 - Before committing anything that touches the parser, the renderer or an
   exporter, run `npm run test:all`. `npm test` alone does not cover slides.
-  (882 fast + 396 browser = 1278 as of v0.11.0)
+  (887 fast + 396 browser = 1283 with fold sync, unreleased after v0.11.0)
 - Python binding: `python3 bindings/python/test/test_binding.py` (needs `node`, and
   `setuptools` for the wheel test — Python 3.12+ no longer bundles it)
 - Tests exit non-zero on failure
