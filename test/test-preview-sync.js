@@ -61,7 +61,8 @@ window.requestAnimationFrame = function (f) { f(); return 0; };
 ${PREVIEW_SYNC_SCRIPT}
 window.__sync = window.sdocPreviewSync(
   { postMessage: function (m) { window.__posted.push(m); } },
-  { scrollEditor: true, scrollPreview: true, initialLine: ${INITIAL_LINE} }
+  { scrollEditor: true, scrollPreview: true, folding: true, initialLine: ${INITIAL_LINE} },
+  { folded: function () { window.__saved = (window.__saved || 0) + 1; } }
 );
 `;
 
@@ -128,6 +129,36 @@ const DRIVE_SCRIPT = `
     var sweep = revealed().slice(start).map(function (m) { return m.line; });
     for (var i = 1; i < sweep.length; i++) if (sweep[i] < sweep[i - 1]) back++;
     out.sweep = { reports: sweep.length, backwards: back };
+
+    // Folding. A section with a toggle, as the editor would name it: by the
+    // source line of its heading.
+    var heading = [].slice.call(document.querySelectorAll(".sdoc-heading[data-line]")).filter(function (h) {
+      return h.querySelector(".sdoc-toggle") && +h.getAttribute("data-line") > 40;
+    })[0];
+    var scope = heading.closest(".sdoc-scope"), line = +heading.getAttribute("data-line");
+    var tell = function (m) { m.type = "folds"; window.dispatchEvent(new MessageEvent("message", { data: m })); };
+    var is = function () { return scope.classList.contains("sdoc-collapsed"); };
+    var count = function () { return document.querySelectorAll(".sdoc-scope.sdoc-collapsed").length; };
+    await wait(300);
+    var r0 = revealed().length, s0 = window.__saved || 0;
+    tell({ folded: [line], unfolded: [] });
+    main.scrollTop = Math.max(0, main.scrollTop - 5);
+    scrolled();
+    out.fold = { line: line, collapsed: is(), others: count() - 1, saved: (window.__saved || 0) - s0, echoed: revealed().length - r0 };
+    tell({ folded: [line], unfolded: [] });
+    out.foldAgainSaved = (window.__saved || 0) - s0;
+    // A fold that is no section's heading: a list, a code block, a line with nothing on it.
+    tell({ folded: [line + 1, 999999, "x"], unfolded: [] });
+    out.strangers = count() - 1;
+    tell({ folded: [], unfolded: [line] });
+    out.unfold = { collapsed: is(), count: count() };
+    // And the other way: collapsed here, the editor is told which line.
+    var sent = function () { return window.__posted.filter(function (m) { return m.type === "setFold"; }); };
+    scope.classList.add("sdoc-collapsed");
+    window.__sync.toggled(scope);
+    scope.classList.remove("sdoc-collapsed");
+    window.__sync.toggled(scope);
+    out.toggled = sent();
   }
   function start() {
     run().catch(function (e) { out.__error = String((e && e.message) || e); }).then(report);
@@ -167,6 +198,16 @@ test("preview and editor agree on every block, both ways, without echoing (brows
 
   assert(r.sweep.reports > 100 && r.sweep.backwards === 0,
     "a sweep down the page never goes back a line: " + JSON.stringify(r.sweep));
+
+  assert(r.fold.collapsed && r.fold.others === 0 && r.fold.saved === 1,
+    "a section folded in the editor collapses here, alone, and is remembered: " + JSON.stringify(r.fold));
+  assert(r.fold.echoed === 0, "and the page moving under it is not sent back as a scroll: " + r.fold.echoed);
+  assert(r.foldAgainSaved === 1, "told again, nothing changes: " + r.foldAgainSaved);
+  assert(r.strangers === 0, "a fold that is no section's heading collapses nothing: " + r.strangers);
+  assert(!r.unfold.collapsed && r.unfold.count === 0, "unfolded there, it opens here: " + JSON.stringify(r.unfold));
+  assert(JSON.stringify(r.toggled) === JSON.stringify([
+    { type: "setFold", line: r.fold.line, collapsed: true }, { type: "setFold", line: r.fold.line, collapsed: false }]),
+    "collapsed and opened here, the editor is told the heading's line each time: " + JSON.stringify(r.toggled));
 });
 
 Promise.all(asyncTests).then(() => {

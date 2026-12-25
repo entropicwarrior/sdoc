@@ -2,7 +2,7 @@
   "name": "vscode-sdoc",
   "displayName": "SDOC - Docs for Human/Agent Teams",
   "description": "A plain-text documentation format with explicit brace scoping — deterministic parsing, AI-agent efficiency, and 10-50x token savings vs Markdown.",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "publisher": "entropicwarrior-msenfin",
   "license": "MIT",
   "repository": {
@@ -155,6 +155,11 @@
           "type": "boolean",
           "default": true,
           "description": "When the source editor is scrolled, scroll the preview to the same place."
+        },
+        "sdoc.preview.syncFolding": {
+          "type": "boolean",
+          "default": true,
+          "description": "Folding a section in the source editor collapses it in the preview, and collapsing one in the preview folds it in the editor."
         }
       }
     },

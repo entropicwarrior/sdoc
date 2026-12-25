@@ -7,7 +7,7 @@ const vscode = require("vscode");
 const { hrefCandidates, hrefPathExists } = require("./href-path");
 const { parseSdoc, extractMeta, resolveIncludes, renderHtmlDocumentFromParsed, slugify, listSections, getDocumentScope, foldRootSiblings, RESERVED_SCOPE_IDS, validateRefs, validateCitations, validateSignposts, fixSignpostOrder } = require("./sdoc");
 const { buildKnowledgeSkeleton } = require("./knowledge-template");
-const { PREVIEW_SYNC_SCRIPT } = require("./preview-sync");
+const { PREVIEW_SYNC_SCRIPT, foldChanges, revealAhead, revealOutcome } = require("./preview-sync");
 
 const PREVIEW_VIEW_TYPE = "sdoc.preview";
 // The preview as an editor of the file itself: offered by Reopen Editor With,
@@ -44,7 +44,11 @@ function removePreview(key, panel) {
   const set = panels.get(key);
   if (!set) return;
   set.delete(panel);
-  if (!set.size) panels.delete(key);
+  if (!set.size) {
+    panels.delete(key);
+    stylesheetsByKey.delete(key);
+    syncOutsideStyleWatchers();
+  }
 }
 
 // The panels VS Code made for the preview editor, as against the ones
@@ -97,6 +101,52 @@ function previewFileDeleted(uri) {
       if (!editorPanels.has(panel)) panel.dispose();
     }
   }, 500);
+}
+
+// The stylesheets each previewed document read at its last render, by document
+// uri: style and style-append from its @meta and from the sdoc.config.json
+// files above it. A path is kept whether or not the file was there, so creating
+// a missing stylesheet renders the preview again too.
+const stylesheetsByKey = new Map();
+
+// A stylesheet or an sdoc.config.json has changed on disk or been saved: render
+// again the previews that read it. A config can add or drop stylesheets, so a
+// change to one renders every preview. previewFileChanged debounces, so a save
+// in VS Code, which the watcher also sees, renders once.
+function previewStylesChanged(uri) {
+  const changed = uri.fsPath;
+  const isConfig = path.basename(changed) === CONFIG_FILENAME;
+  for (const key of panels.keys()) {
+    const used = stylesheetsByKey.get(key);
+    if (isConfig || (used && used.has(changed))) previewFileChanged(vscode.Uri.parse(key));
+  }
+}
+
+// The workspace watcher sees only the workspace's folders. A stylesheet outside
+// them gets a watcher of its own while some open preview reads it.
+const outsideStyleWatchers = new Map();
+function syncOutsideStyleWatchers() {
+  const wanted = new Set();
+  for (const key of panels.keys()) {
+    for (const file of stylesheetsByKey.get(key) || []) {
+      if (!vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file))) wanted.add(file);
+    }
+  }
+  for (const [file, watcher] of outsideStyleWatchers) {
+    if (!wanted.has(file)) {
+      watcher.dispose();
+      outsideStyleWatchers.delete(file);
+    }
+  }
+  for (const file of wanted) {
+    if (outsideStyleWatchers.has(file)) continue;
+    const watcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(vscode.Uri.file(path.dirname(file)), path.basename(file)));
+    watcher.onDidChange(previewStylesChanged);
+    watcher.onDidCreate(previewStylesChanged);
+    watcher.onDidDelete(previewStylesChanged);
+    outsideStyleWatchers.set(file, watcher);
+  }
 }
 
 let activeServer = null;  // { server, port, rootDir }
@@ -466,9 +516,15 @@ function activate(context) {
       const key = document.uri.toString();
       const previews = previewsOf(key);
       if (!previews.length || !event.visibleRanges.length) return;
+      // Before the scroll: a section that collapses moves everything below it,
+      // and the line sent after is then placed in the page as it now is.
+      sendFolds(event.textEditor, previews);
       if (!syncSettings().scrollPreview) return;
       const ours = revealedByPreview.get(key);
-      if (ours && Date.now() - ours < SYNC_ECHO_MS) return;
+      if (ours && Date.now() - ours < SYNC_ECHO_MS) {
+        revealLanded(event.textEditor);
+        return;
+      }
       for (const panel of previews) {
         panel.webview.postMessage({ type: "scrollToLine", line: event.visibleRanges[0].start.line + 1 });
       }
@@ -487,6 +543,8 @@ function activate(context) {
       if (event.document.languageId !== "sdoc") {
         return;
       }
+      knownFolds.delete(event.document.uri.toString());
+      revealAheadBy.delete(event.document.uri.toString());
       updatePreview(event.document);
       if (diagnosticTimer) clearTimeout(diagnosticTimer);
       diagnosticTimer = setTimeout(() => updateDiagnostics(event.document, false), 500);
@@ -510,7 +568,7 @@ function activate(context) {
       }
 
       if (path.basename(filePath) === CONFIG_FILENAME || filePath.endsWith(".css")) {
-        updateAllPreviews();
+        previewStylesChanged(document.uri);
       }
     })
   );
@@ -527,6 +585,18 @@ function activate(context) {
   fsWatcher.onDidCreate(previewFileChanged);
   fsWatcher.onDidDelete(previewFileDeleted);
   context.subscriptions.push(fsWatcher);
+
+  // Stylesheets and sdoc.config.json, changed on disk by an agent or another
+  // tool: the previews that read them render again, as on a save in VS Code.
+  const styleWatcher = vscode.workspace.createFileSystemWatcher("**/{*.css," + CONFIG_FILENAME + "}");
+  styleWatcher.onDidChange(previewStylesChanged);
+  styleWatcher.onDidCreate(previewStylesChanged);
+  styleWatcher.onDidDelete(previewStylesChanged);
+  context.subscriptions.push(styleWatcher);
+  context.subscriptions.push({ dispose: () => {
+    for (const watcher of outsideStyleWatchers.values()) watcher.dispose();
+    outsideStyleWatchers.clear();
+  } });
 
   // A file renamed in VS Code, or a folder holding it: a preview to the side
   // follows it to its new name, as its source tab does. (The preview editor is
@@ -740,6 +810,9 @@ function handleWebviewMessage(message, document, panel) {
     case "revealLine":
       revealSourceLine(document, message.line);
       break;
+    case "setFold":
+      foldInEditor(document, message.line, !!message.collapsed, panel);
+      break;
     case "openLink":
       if (message.href) {
         openLink(message.href, document);
@@ -810,7 +883,8 @@ function syncSettings() {
   const config = vscode.workspace.getConfiguration("sdoc.preview");
   return {
     scrollEditor: config.get("scrollEditorWithPreview", true),
-    scrollPreview: config.get("scrollPreviewWithEditor", true)
+    scrollPreview: config.get("scrollPreviewWithEditor", true),
+    folding: config.get("syncFolding", true)
   };
 }
 
@@ -824,6 +898,18 @@ function editorsShowing(document) {
 // back to the preview that asked for it.
 const revealedByPreview = new Map();
 const SYNC_ECHO_MS = 250;
+// The rows VS Code keeps at the top of an editor for pinned headings.
+function stickyRows(document) {
+  const config = vscode.workspace.getConfiguration("editor", document);
+  if (!config.get("stickyScroll.enabled", true)) return 0;
+  return Math.max(0, config.get("stickyScroll.maxLineCount", 5) || 0);
+}
+
+// Per document: how many lines ahead the last reveal had to ask (see
+// revealAhead in preview-sync.js), and the reveal still to be checked.
+const revealAheadBy = new Map();
+const pendingReveal = new Map();
+const REVEAL_SETTLE_MS = 80;
 
 // The preview has scrolled: the source line at its top goes to the top of
 // every editor showing the document. Never opens one, never moves the cursor
@@ -834,12 +920,45 @@ function revealSourceLine(document, line) {
   if (!editors.length || !(line > 0)) return;
   // The editor's document, not the one the preview was opened with: that one
   // is stale once its tab has been closed and the file reopened.
-  const lineCount = editors[0].document.lineCount;
-  const index = Math.max(0, Math.min(lineCount - 1, Math.floor(line) - 1));
-  revealedByPreview.set(document.uri.toString(), Date.now());
+  const source = editors[0].document;
+  const target = Math.max(0, Math.min(source.lineCount - 1, Math.floor(line) - 1));
+  revealFirst(source, target, 0);
+}
+
+// Make `target` the first line of every editor showing the document. tries:
+// how many times this target has already been corrected.
+function revealFirst(document, target, tries) {
+  const key = document.uri.toString();
+  const editors = editorsShowing(document);
+  if (!editors.length) return;
+  const reserve = stickyRows(document);
+  const asked = revealAhead(target, revealAheadBy.has(key) ? revealAheadBy.get(key) : null, reserve, document.lineCount);
+  const before = pendingReveal.get(key);
+  if (before && before.timer) clearTimeout(before.timer);
+  pendingReveal.set(key, { target, asked, reserve, tries, timer: null });
+  revealedByPreview.set(key, Date.now());
   for (const editor of editors) {
-    editor.revealRange(new vscode.Range(index, 0, index, 0), vscode.TextEditorRevealType.AtTop);
+    editor.revealRange(new vscode.Range(asked, 0, asked, 0), vscode.TextEditorRevealType.AtTop);
   }
+}
+
+// An editor has moved to a line the preview asked for. Where its window now
+// starts says how many lines the pinned rows were, for the next reveal; and
+// if this one landed off, it is put right once the preview has stopped
+// asking, so a scroll in progress is not fought line by line.
+function revealLanded(editor) {
+  const document = editor.document;
+  const key = document.uri.toString();
+  const pending = pendingReveal.get(key);
+  if (!pending || !editor.visibleRanges.length) return;
+  const outcome = revealOutcome(pending.target, pending.asked, editor.visibleRanges[0].start.line, pending.reserve, document.lineCount);
+  if (outcome.ahead !== null) revealAheadBy.set(key, outcome.ahead);
+  if (pending.timer) clearTimeout(pending.timer);
+  pending.timer = null;
+  if (outcome.off === 0 || pending.tries >= 2) return;
+  pending.timer = setTimeout(() => {
+    if (pendingReveal.get(key) === pending) revealFirst(document, pending.target, pending.tries + 1);
+  }, REVEAL_SETTLE_MS);
 }
 
 // The line at the top of an editor showing this document, if one is.
@@ -847,6 +966,79 @@ function editorTopLine(document) {
   const editor = editorsShowing(document)[0];
   if (!editor || !editor.visibleRanges.length) return null;
   return editor.visibleRanges[0].start.line + 1;
+}
+
+// ---- Fold sync -------------------------------------------------------------
+
+// The heading lines last seen folded in an editor, per document. Line numbers
+// go stale with an edit, so an edit forgets them (see onDidChangeTextDocument).
+const knownFolds = new Map();
+
+// The editor's visible ranges have changed: tell the preview which sections
+// have just been folded or unfolded. Only changes are sent, so a section
+// collapsed in the preview alone is left as the reader put it.
+function sendFolds(editor, previews) {
+  if (!syncSettings().folding) return;
+  const key = editor.document.uri.toString();
+  const ranges = editor.visibleRanges.map((r) => [r.start.line, r.end.line]);
+  const change = foldChanges(knownFolds.get(key) || [], ranges);
+  knownFolds.set(key, change.known);
+  if (change.folded.length || change.unfolded.length) {
+    for (const panel of previews) {
+      panel.webview.postMessage({ type: "folds", folded: change.folded, unfolded: change.unfolded });
+    }
+  }
+}
+
+// A section was collapsed or opened in the preview: fold or unfold it in the
+// editor showing the source. VS Code folds only the editor that has the
+// focus, so the focus goes to the editor for the length of the command and
+// comes straight back to the preview; the cursor does not move, since the
+// fold is asked for by line. With no editor showing the source, nothing.
+//
+// The fold command scrolls the editor to its cursor when the cursor is off
+// screen, which it usually is once the preview has been scrolled. The editor
+// is put back on the line it was showing first: by scrolling, since revealing
+// a line "at the top" puts it under the sticky headings, not at the top.
+let folding = Promise.resolve();
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+async function scrollBackTo(editor, first) {
+  for (let i = 0; i < 3; i++) {
+    await settle();
+    if (!editor.visibleRanges.length) return;
+    const now = editor.visibleRanges[0].start.line;
+    if (now === first) return;
+    await vscode.commands.executeCommand("editorScroll", {
+      to: now < first ? "down" : "up", by: "line", value: Math.abs(first - now), revealCursor: false
+    });
+  }
+}
+function foldInEditor(document, line, collapsed, panel) {
+  if (!syncSettings().folding || !(line > 0)) return;
+  const key = document.uri.toString();
+  // The document's other previews collapse the same section, as they would
+  // had the editor folded it: the editor's report is not sent (see below).
+  const heading = [line];
+  for (const other of previewsOf(key)) {
+    if (other !== panel) {
+      other.webview.postMessage({ type: "folds", folded: collapsed ? heading : [], unfolded: collapsed ? [] : heading });
+    }
+  }
+  folding = folding.then(async () => {
+    const editor = editorsShowing(document)[0];
+    if (!editor || !previewsOf(key).includes(panel)) return;
+    // Known before the editor reports it, so its report is not sent back.
+    const known = new Set(knownFolds.get(key) || []);
+    if (collapsed) known.add(line); else known.delete(line);
+    knownFolds.set(key, [...known].sort((a, b) => a - b));
+    revealedByPreview.set(key, Date.now());
+    const first = editor.visibleRanges.length ? editor.visibleRanges[0].start.line : null;
+    const focused = await vscode.window.showTextDocument(editor.document, { viewColumn: editor.viewColumn, preserveFocus: false });
+    await vscode.commands.executeCommand(collapsed ? "editor.fold" : "editor.unfold", { selectionLines: [line - 1], levels: 1 });
+    if (first !== null) await scrollBackTo(focused, first);
+    panel.reveal(panel.viewColumn, false);
+    revealedByPreview.set(key, Date.now());
+  }).catch(() => {});
 }
 
 function updatePreview(document) {
@@ -978,6 +1170,9 @@ ${PREVIEW_SYNC_SCRIPT}
     }
   });
 
+  // The scroll and fold sync with the editor, once it is set up below.
+  var previewSync = null;
+
   // Collapsible scopes
   document.addEventListener('click', function(e) {
     if (!e.target.classList.contains('sdoc-toggle')) {
@@ -988,6 +1183,8 @@ ${PREVIEW_SYNC_SCRIPT}
     if (scope) {
       scope.classList.toggle('sdoc-collapsed');
       saveCollapseState();
+      // The editor folds the same section, if it is showing the source.
+      if (previewSync) previewSync.toggled(scope);
     }
   });
 
@@ -1056,7 +1253,7 @@ ${PREVIEW_SYNC_SCRIPT}
   // Scroll sync with the editor. After the pixel restore above, so that when
   // an editor is showing the source, its line wins.
   if (window.sdocPreviewSync) {
-    window.sdocPreviewSync(vscodeApi, ${JSON.stringify(syncOptions || {})});
+    previewSync = window.sdocPreviewSync(vscodeApi, ${JSON.stringify(syncOptions || {})}, { folded: saveCollapseState });
   }
 
 })();
@@ -1223,6 +1420,7 @@ async function buildHtml(document, title, webview) {
   const metaResult = extractMeta(parsed.nodes);
   const config = loadConfigForDocument(document);
   const metaStyles = resolveMetaStyles(metaResult.meta, document.uri.fsPath);
+  recordStylesheets(document.uri.toString(), config, metaStyles);
 
   const docDir = path.dirname(document.uri.fsPath);
   await resolveIncludes(metaResult.nodes, (src) => resolveIncludeSrc(src, docDir));
@@ -1399,20 +1597,33 @@ function resolveMetaStyles(meta, documentPath) {
   const docDir = documentPath ? path.dirname(documentPath) : "";
   const result = {
     styleCss: null,
-    styleAppendCss: null
+    styleAppendCss: null,
+    paths: []
   };
 
   if (meta && meta.stylePath) {
     const stylePath = resolvePath(docDir, meta.stylePath);
+    result.paths.push(stylePath);
     result.styleCss = loadCss(stylePath);
   }
 
   if (meta && meta.styleAppendPath) {
     const styleAppendPath = resolvePath(docDir, meta.styleAppendPath);
+    result.paths.push(styleAppendPath);
     result.styleAppendCss = loadCss(styleAppendPath);
   }
 
   return result;
+}
+
+// Note the stylesheets a previewed document reads, for previewStylesChanged.
+function recordStylesheets(key, config, metaStyles) {
+  if (!panels.has(key)) return;
+  const used = new Set(metaStyles.paths);
+  if (config.style) used.add(config.style);
+  for (const item of config.styleAppend) used.add(item);
+  stylesheetsByKey.set(key, used);
+  syncOutsideStyleWatchers();
 }
 
 function resolvePath(baseDir, target) {
